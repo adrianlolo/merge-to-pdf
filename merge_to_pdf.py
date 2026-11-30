@@ -6,7 +6,7 @@ import os
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import pymupdf as fitz
 from PIL import Image, ImageOps
@@ -19,13 +19,22 @@ MARGIN = 0  # page margin in points (0 = content fitted to the page edges)
 PDF_EXT = {".pdf"}
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
 
-# Color scheme
+# Color scheme: "Night and sky blue" (taste-skill palette blue-black-cornflower)
 C = {
-    "bg0": "#010403", "bg1": "#080d0a", "bg2": "#0f1612", "bg3": "#161f19",
-    "bg4": "#1a3327", "line": "#274b34", "line_strong": "#3d6b4c",
-    "fg": "#f0faf3", "fg_muted": "#a7bfae", "green": "#24a63f",
-    "green_bright": "#33e657", "green_dim": "#26643b", "on_green": "#00170a",
-    "alarm": "#ff3b2f", "warn": "#ffcc00",
+    "bg": "#0a0d14",          # window
+    "surface": "#131824",     # file list panel
+    "button": "#1a2030",      # secondary buttons
+    "selected": "#16314a",    # selected list row, button hover
+    "line": "#232b3b",
+    "thumb": "#2a3448",       # scrollbar thumb
+    "thumb_hover": "#3a4a66",
+    "fg": "#e9edf3",
+    "fg_muted": "#8891a1",
+    "accent": "#5ab9fc",
+    "accent_hover": "#8ccfff",
+    "on_accent": "#0a0d14",
+    "alarm": "#ff6b6b",
+    "warn": "#ffcc00",
 }
 
 
@@ -182,6 +191,37 @@ def merge(paths, output, progress=None):
 APP_TITLE = "Merge to PDF"
 
 
+def _colorref(hex_color):
+    """'#rrggbb' -> Windows COLORREF (0x00bbggrr)."""
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return r | (g << 8) | (b << 16)
+
+
+def style_window_frame(root):
+    """Paint the native title bar and border in the app colours (Windows 11).
+
+    Keeps the real window (snap, taskbar, Alt+Tab, rounded corners from Windows 11)
+    while making the frame blend into the window. Older Windows ignores the
+    colour attributes and gets the dark title bar only.
+    """
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+
+        def set_attr(attr, value):
+            v = ctypes.c_int(value)
+            dwm(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+
+        set_attr(20, 1)                          # DWMWA_USE_IMMERSIVE_DARK_MODE
+        set_attr(33, 2)                          # DWMWA_WINDOW_CORNER_PREFERENCE: round
+        set_attr(34, _colorref(C["line"]))       # DWMWA_BORDER_COLOR
+        set_attr(35, _colorref(C["bg"]))         # DWMWA_CAPTION_COLOR
+        set_attr(36, _colorref(C["fg_muted"]))   # DWMWA_TEXT_COLOR
+    except Exception:  # noqa: BLE001  (not Windows, or an old one)
+        pass
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -189,33 +229,44 @@ class App:
         root.title(APP_TITLE)
         root.geometry("640x560")
         root.minsize(480, 400)
-        root.configure(bg=C["bg1"])
+        root.configure(bg=C["bg"])
 
         # header
-        head = tk.Frame(root, bg=C["bg1"])
+        head = tk.Frame(root, bg=C["bg"])
         head.pack(fill="x", padx=16, pady=(14, 6))
-        tk.Label(head, text="MERGE TO PDF", bg=C["bg1"], fg=C["green_bright"],
+        tk.Label(head, text="MERGE TO PDF", bg=C["bg"], fg=C["accent"],
                  font=("Segoe UI Semibold", 13)).pack(side="left")
-        self.count_lbl = tk.Label(head, text="", bg=C["bg1"], fg=C["fg_muted"],
+        self.count_lbl = tk.Label(head, text="", bg=C["bg"], fg=C["fg_muted"],
                                   font=("Segoe UI", 10))
         self.count_lbl.pack(side="right")
 
         # drop zone + list
         zone = tk.Frame(root, bg=C["line"], padx=1, pady=1)
         zone.pack(fill="both", expand=True, padx=16, pady=6)
-        inner = tk.Frame(zone, bg=C["bg2"])
+        inner = tk.Frame(zone, bg=C["surface"])
         inner.pack(fill="both", expand=True)
 
         self.listbox = tk.Listbox(
-            inner, bg=C["bg2"], fg=C["fg"], selectbackground=C["bg4"],
-            selectforeground=C["green_bright"], highlightthickness=0, bd=0,
+            inner, bg=C["surface"], fg=C["fg"], selectbackground=C["selected"],
+            selectforeground=C["accent_hover"], highlightthickness=0, bd=0,
             activestyle="none", font=("Segoe UI", 10), selectmode="extended")
-        sb = tk.Scrollbar(inner, command=self.listbox.yview)
+        style = ttk.Style(root)
+        style.theme_use("clam")  # the only built-in theme whose scrollbar takes colours
+        style.configure(
+            "Dark.Vertical.TScrollbar", background=C["thumb"], troughcolor=C["surface"],
+            bordercolor=C["surface"], lightcolor=C["thumb"], darkcolor=C["thumb"],
+            arrowcolor=C["fg_muted"], gripcount=0)
+        style.map("Dark.Vertical.TScrollbar",
+                  background=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])],
+                  lightcolor=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])],
+                  darkcolor=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])])
+        sb = ttk.Scrollbar(inner, command=self.listbox.yview,
+                           style="Dark.Vertical.TScrollbar")
         self.listbox.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
 
-        self.hint = tk.Label(inner, bg=C["bg2"], fg=C["fg_muted"],
+        self.hint = tk.Label(inner, bg=C["surface"], fg=C["fg_muted"],
                              font=("Segoe UI", 11), text=T["hint"])
         self.hint.place(relx=0.5, rely=0.5, anchor="center")
 
@@ -225,7 +276,7 @@ class App:
         self.listbox.bind("<Delete>", lambda e: self.remove())
 
         # edit buttons
-        bar = tk.Frame(root, bg=C["bg1"])
+        bar = tk.Frame(root, bg=C["bg"])
         bar.pack(fill="x", padx=16, pady=(4, 4))
         self._btn(bar, T["add"], self.add_dialog).pack(side="left")
         self._btn(bar, "▲", lambda: self.move(-1), w=3).pack(side="left", padx=(8, 0))
@@ -234,15 +285,15 @@ class App:
         self._btn(bar, T["clear"], self.clear).pack(side="left", padx=(4, 0))
 
         # save
-        bottom = tk.Frame(root, bg=C["bg1"])
+        bottom = tk.Frame(root, bg=C["bg"])
         bottom.pack(fill="x", padx=16, pady=(6, 14))
-        self.status = tk.Label(bottom, text="", bg=C["bg1"], fg=C["fg_muted"],
+        self.status = tk.Label(bottom, text="", bg=C["bg"], fg=C["fg_muted"],
                                font=("Segoe UI", 9), anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
         self.save_btn = tk.Button(
-            bottom, text=T["save"], command=self.save, bg=C["green"],
-            fg=C["on_green"], activebackground=C["green_bright"],
-            activeforeground=C["on_green"], relief="flat", bd=0, padx=18, pady=7,
+            bottom, text=T["save"], command=self.save, bg=C["accent"],
+            fg=C["on_accent"], activebackground=C["accent_hover"],
+            activeforeground=C["on_accent"], relief="flat", bd=0, padx=18, pady=7,
             font=("Segoe UI Semibold", 10), cursor="hand2")
         self.save_btn.pack(side="right")
 
@@ -250,8 +301,8 @@ class App:
 
     def _btn(self, parent, text, cmd, w=None):
         return tk.Button(
-            parent, text=text, command=cmd, width=w, bg=C["bg3"], fg=C["fg"],
-            activebackground=C["bg4"], activeforeground=C["green_bright"],
+            parent, text=text, command=cmd, width=w, bg=C["button"], fg=C["fg"],
+            activebackground=C["selected"], activeforeground=C["accent_hover"],
             relief="flat", bd=0, padx=10, pady=5, font=("Segoe UI", 9),
             highlightthickness=1, highlightbackground=C["line"], cursor="hand2")
 
@@ -312,10 +363,11 @@ class App:
             self.listbox.insert("end", f"  {n:>3}.   {os.path.basename(p)}")
         for i in select:
             self.listbox.selection_set(i)
+        # the hint stays placed and only changes stacking: unmapping it left a ghost
         if self.files:
-            self.hint.place_forget()
+            self.hint.lower(self.listbox)
         else:
-            self.hint.place(relx=0.5, rely=0.5, anchor="center")
+            self.hint.lift(self.listbox)
         self.count_lbl.configure(text=T["count"].format(n=len(self.files)))
         self.status.configure(text="", fg=C["fg_muted"])
 
@@ -355,7 +407,7 @@ class App:
             self.status.configure(text=T["save_error"], fg=C["alarm"])
             messagebox.showerror(APP_TITLE, T["error_msg"].format(err=err))
             return
-        self.status.configure(text=T["saved"].format(path=out), fg=C["green_bright"])
+        self.status.configure(text=T["saved"].format(path=out), fg=C["accent_hover"])
         if messagebox.askyesno(APP_TITLE, T["open_q"]):
             os.startfile(out)
 
@@ -363,6 +415,7 @@ class App:
 def main():
     root = TkinterDnD.Tk()
     app = App(root)
+    style_window_frame(root)
     # files dropped onto the .exe icon arrive as command-line arguments
     if len(sys.argv) > 1:
         app.add_paths(sys.argv[1:])

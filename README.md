@@ -2,7 +2,7 @@
 
 A simple Windows app: drag in PDF files and images, and it saves them as a single PDF in the order you added them. Every file (and every page of a PDF) gets its own A4 page.
 
-![App window](docs/screenshot-en.png)
+![App window](docs/screenshot-dark-blue.png)
 
 ## Download
 
