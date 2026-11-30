@@ -17,6 +17,8 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 # A4 in PDF points
 A4_W, A4_H = 595.276, 841.890
 MARGIN = 0  # page margin in points (0 = content fitted to the page edges)
+NUM_BAND = 22  # strip kept free at the bottom of each page for its number
+NUM_SIZE = 9   # page number font size (pt)
 
 # "Compress": images are kept at about 150 dpi on A4 (long x short side in pixels)
 COMPRESS_LONG, COMPRESS_SHORT = 1754, 1240
@@ -60,6 +62,17 @@ STRINGS = {
         "clear": "Clear",
         "save": "Save PDF",
         "compress": "Compress",
+        "options": "OPTIONS",
+        "numbers": "Page numbers",
+        "num_from": "from",
+        "tip_numbers": "Adds a page number at the bottom center of every page, "
+                       "e.g. “3 / 12”. Page content is scaled down slightly "
+                       "so the number never covers it.",
+        "tip_start": "Number of the first page. Useful when this file continues "
+                     "a larger document, e.g. 13 gives “13 / 24”.",
+        "tip_compress": "Makes the file smaller: images are kept at about 150 dpi on A4 "
+                        "(JPEG quality 75), including images inside added PDFs. "
+                        "Good enough for printing and email.",
         "count": "Files: {n}",
         "skipped": "Skipped unsupported: {names}",
         "pick_title": "Select files",
@@ -87,6 +100,17 @@ STRINGS = {
         "clear": "Wyczyść",
         "save": "Zapisz PDF",
         "compress": "Kompresuj",
+        "options": "OPCJE",
+        "numbers": "Numeruj strony",
+        "num_from": "od",
+        "tip_numbers": "Dodaje numer strony na dole, na środku każdej strony, "
+                       "np. „3 / 12”. Treść strony jest lekko pomniejszana, "
+                       "żeby numer jej nie zasłaniał.",
+        "tip_start": "Numer pierwszej strony. Przydaje się, gdy plik jest dalszą "
+                     "częścią większego dokumentu, np. 13 da „13 / 24”.",
+        "tip_compress": "Zmniejsza plik: obrazy są zapisywane w ok. 150 dpi na A4 "
+                        "(JPEG, jakość 75), także obrazy w dodanych PDF-ach. "
+                        "Wystarcza do druku i wysyłki mailem.",
         "count": "Plików: {n}",
         "skipped": "Pominięto nieobsługiwane: {names}",
         "pick_title": "Wybierz pliki",
@@ -147,10 +171,11 @@ def _a4_rect_for(w, h):
     return fitz.Rect(0, 0, A4_H, A4_W) if w > h else fitz.Rect(0, 0, A4_W, A4_H)
 
 
-def _fit_rect(page_rect, w, h):
-    """Rectangle with aspect ratio w:h, centered and fitted into the page."""
+def _fit_rect(page_rect, w, h, bottom=0):
+    """Rectangle with aspect ratio w:h, centered and fitted into the page
+    (minus `bottom` points kept free at the bottom)."""
     box = fitz.Rect(page_rect.x0 + MARGIN, page_rect.y0 + MARGIN,
-                    page_rect.x1 - MARGIN, page_rect.y1 - MARGIN)
+                    page_rect.x1 - MARGIN, page_rect.y1 - max(MARGIN, bottom))
     scale = min(box.width / w, box.height / h)
     nw, nh = w * scale, h * scale
     x0 = box.x0 + (box.width - nw) / 2
@@ -158,7 +183,7 @@ def _fit_rect(page_rect, w, h):
     return fitz.Rect(x0, y0, x0 + nw, y0 + nh)
 
 
-def _add_pdf(out, path):
+def _add_pdf(out, path, bottom=0):
     src = fitz.open(path)
     try:
         if src.needs_pass:
@@ -167,7 +192,7 @@ def _add_pdf(out, path):
             r = src[i].rect  # accounts for page rotation
             page_rect = _a4_rect_for(r.width, r.height)
             page = out.new_page(width=page_rect.width, height=page_rect.height)
-            page.show_pdf_page(_fit_rect(page_rect, r.width, r.height), src, i)
+            page.show_pdf_page(_fit_rect(page_rect, r.width, r.height, bottom), src, i)
     finally:
         src.close()
 
@@ -195,7 +220,7 @@ def _image_frames(path):
         return frames
 
 
-def _add_image(out, path, compress=False):
+def _add_image(out, path, compress=False, bottom=0):
     for frame in _image_frames(path):
         w, h = frame.size
         buf = io.BytesIO()
@@ -210,10 +235,24 @@ def _add_image(out, path, compress=False):
             frame.save(buf, "PNG")
         page_rect = _a4_rect_for(w, h)
         page = out.new_page(width=page_rect.width, height=page_rect.height)
-        page.insert_image(_fit_rect(page_rect, w, h), stream=buf.getvalue())
+        page.insert_image(_fit_rect(page_rect, w, h, bottom), stream=buf.getvalue())
 
 
-def merge(paths, output, progress=None, compress=False):
+def _number_pages(out, start=1):
+    """'n / N' centered in the free strip at the bottom of every page,
+    counting from `start` (N is the last page's number)."""
+    last = start + out.page_count - 1
+    for i, page in enumerate(out):
+        text = f"{start + i} / {last}"
+        tw = fitz.get_text_length(text, fontname="helv", fontsize=NUM_SIZE)
+        r = page.rect
+        y = r.y1 - (NUM_BAND - NUM_SIZE * 0.7) / 2  # baseline: digits centered in the strip
+        page.insert_text(((r.width - tw) / 2, y), text, fontname="helv",
+                         fontsize=NUM_SIZE, color=(0.35, 0.35, 0.35))
+
+
+def merge(paths, output, progress=None, compress=False, numbers=None):
+    """numbers: None = no page numbers, otherwise the first page's number."""
     with FITZ_LOCK:
         out = fitz.open()
         try:
@@ -221,13 +260,16 @@ def merge(paths, output, progress=None, compress=False):
                 if progress:
                     progress(idx, len(paths), p)
                 ext = os.path.splitext(p)[1].lower()
+                bottom = NUM_BAND if numbers is not None else 0
                 try:
                     if ext in PDF_EXT:
-                        _add_pdf(out, p)
+                        _add_pdf(out, p, bottom)
                     else:
-                        _add_image(out, p, compress)
+                        _add_image(out, p, compress, bottom)
                 except Exception as e:  # noqa: BLE001
                     raise RuntimeError(f"{os.path.basename(p)}: {e}") from e
+            if numbers is not None:
+                _number_pages(out, numbers)
             if compress:
                 if progress:
                     progress(len(paths), len(paths), None)
@@ -480,7 +522,7 @@ class RoundButton(tk.Canvas):
 class RoundCheck(tk.Canvas):
     """Checkbox with a rounded, antialiased box and a label."""
 
-    def __init__(self, parent, text, value=False, font=("Segoe UI", 9)):
+    def __init__(self, parent, text, value=False, font=("Segoe UI", 9), on_change=None):
         bg = parent.cget("bg")
         f = tkfont.Font(root=parent, font=font)
         box, gap = 16, 8
@@ -488,7 +530,7 @@ class RoundCheck(tk.Canvas):
         h = max(box, f.metrics("linespace")) + 12
         super().__init__(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0,
                          cursor="hand2")
-        self.value, self._inside = value, False
+        self.value, self._inside, self._on_change = value, False, on_change
         self._imgs = {"on": check_image(box, True, bg), "off": check_image(box, False, bg),
                       "hover": check_image(box, False, bg, hover=True)}
         self._box = self.create_image(0, h / 2, anchor="w")
@@ -507,10 +549,54 @@ class RoundCheck(tk.Canvas):
         if self._inside:
             self.value = not self.value
             self._draw()
+            if self._on_change:
+                self._on_change(self.value)
 
     def _draw(self):
         key = "on" if self.value else ("hover" if self._inside else "off")
         self.itemconfigure(self._box, image=self._imgs[key])
+
+
+class Tooltip:
+    """Small dark popup shown after the mouse rests on `widgets` for a moment."""
+
+    DELAY = 450
+
+    def __init__(self, widgets, text):
+        self.text, self._tip, self._job = text, None, None
+        for w in widgets:
+            w.bind("<Enter>", lambda e, w=w: self._schedule(w), add="+")
+            w.bind("<Leave>", lambda e: self._hide(), add="+")
+            w.bind("<ButtonPress>", lambda e: self._hide(), add="+")
+        self._root = widgets[0]
+
+    def _schedule(self, w):
+        self._hide()
+        self._job = w.after(self.DELAY, lambda: self._show(w))
+
+    def _show(self, w):
+        self._job = None
+        tip = tk.Toplevel(w)
+        tip.wm_overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tip.configure(bg=C["line"])
+        tk.Label(tip, text=self.text, bg=C["button"], fg=C["fg"], font=("Segoe UI", 9),
+                 justify="left", wraplength=260, padx=10, pady=7).pack(padx=1, pady=1)
+        tip.update_idletasks()
+        x = w.winfo_rootx()
+        y = w.winfo_rooty() + w.winfo_height() + 6
+        # keep it on screen (the options column is on the right edge of the window)
+        x = min(x, w.winfo_screenwidth() - tip.winfo_reqwidth() - 8)
+        tip.geometry(f"+{x}+{y}")
+        self._tip = tip
+
+    def _hide(self):
+        if self._job:
+            self._root.after_cancel(self._job)
+            self._job = None
+        if self._tip:
+            self._tip.destroy()
+            self._tip = None
 
 
 class RoundPanel(tk.Canvas):
@@ -564,7 +650,7 @@ class FileList(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Motion>", lambda e: self._set_hover(self._index_at(e.y)))
         self.bind("<Leave>", lambda e: self._set_hover(None))
-        self.bind("<MouseWheel>", lambda e: self.yview_scroll(int(-e.delta / 40), "units"))
+        self.bind("<MouseWheel>", lambda e: self._scroll(int(-e.delta / 40)))
         self.bind("<Delete>", lambda e: self.remove_selected())
         self.bind("<Control-a>", self._select_all)
 
@@ -625,7 +711,8 @@ class FileList(tk.Canvas):
         if not n:
             self.create_text(w / 2, max(self.winfo_height(), 1) / 2, text=T["hint"],
                              fill=C["fg_muted"], font=self._f_hint, justify="center")
-            self.configure(scrollregion=(0, 0, w, 1))
+            self.configure(scrollregion=(0, 0, w, max(self.winfo_height(), 1)))
+            self.yview_moveto(0)
             return
         box_cx = 46 + THUMB_H / 2        # thumbnail box centre (fits landscape too)
         tx = 46 + THUMB_H + 12           # text column
@@ -654,7 +741,15 @@ class FileList(tk.Canvas):
             ly = min(max(self._drop_at * ROW_H, 2), n * ROW_H - 2)
             self.create_line(10, ly, w - 10, ly, fill=C["accent"], width=2,
                              capstyle="round")
-        self.configure(scrollregion=(0, 0, w, n * ROW_H))
+        # never smaller than the view, so a short list can't be scrolled off the top
+        view_h = max(self.winfo_height(), 1)
+        self.configure(scrollregion=(0, 0, w, max(n * ROW_H, view_h)))
+        if n * ROW_H <= view_h:
+            self.yview_moveto(0)
+
+    def _scroll(self, units):
+        if len(self.items) * ROW_H > self.winfo_height():
+            self.yview_scroll(units, "units")
 
     def _on_configure(self, e):
         self._width = e.width
@@ -706,9 +801,9 @@ class FileList(tk.Canvas):
             self.configure(cursor="fleur")
         h = self.winfo_height()
         if e.y < 24:
-            self.yview_scroll(-1, "units")
+            self._scroll(-1)
         elif e.y > h - 24:
-            self.yview_scroll(1, "units")
+            self._scroll(1)
         y = self.canvasy(e.y)
         self._drop_at = max(0, min(len(self.items), int(round(y / ROW_H))))
         self.redraw()
@@ -729,7 +824,7 @@ class App:
         self.root = root
         root.title(APP_TITLE)
         root.geometry("680x620")
-        root.minsize(520, 420)
+        root.minsize(560, 420)
         root.configure(bg=C["bg"])
 
         # header
@@ -741,9 +836,14 @@ class App:
                                   font=("Segoe UI", 10))
         self.count_lbl.pack(side="right")
 
-        # drop zone + list
-        zone = RoundPanel(root, fill=C["surface"], outline=C["line"])
-        zone.pack(fill="both", expand=True, padx=16, pady=6)
+        # drop zone + list (3/4 of the width) | options column (1/4)
+        mid = tk.Frame(root, bg=C["bg"])
+        mid.pack(fill="both", expand=True, padx=16, pady=6)
+        mid.grid_columnconfigure(0, weight=3, uniform="cols")
+        mid.grid_columnconfigure(1, weight=1, uniform="cols")
+        mid.grid_rowconfigure(0, weight=1)
+        zone = RoundPanel(mid, fill=C["surface"], outline=C["line"])
+        zone.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         inner = zone.body
 
         style = ttk.Style(root)
@@ -767,30 +867,64 @@ class App:
             w.drop_target_register(DND_FILES)
             w.dnd_bind("<<Drop>>", self.on_drop)
 
-        # edit buttons + compression
+        # options column
+        opts_panel = RoundPanel(mid, fill=C["surface"], outline=C["line"])
+        opts_panel.grid(row=0, column=1, sticky="nsew")
+        opts = opts_panel.body
+        sbg = C["surface"]
+        tk.Label(opts, text=T["options"], bg=sbg, fg=C["fg_muted"],
+                 font=("Segoe UI Semibold", 8)).pack(anchor="w", padx=6, pady=(6, 4))
+        self.numbers = RoundCheck(opts, T["numbers"], on_change=self._numbers_toggled)
+        self.numbers.pack(anchor="w", padx=6)
+        num = tk.Frame(opts, bg=sbg)
+        num.pack(anchor="w", padx=(30, 6), pady=(0, 6))
+        self.num_from = tk.Label(num, text=T["num_from"], bg=sbg, fg=C["fg_muted"],
+                                 font=("Segoe UI", 9))
+        self.num_from.pack(side="left", padx=(0, 6))
+        digits = (root.register(lambda v: v == "" or (v.isdigit() and len(v) <= 5)), "%P")
+        self.num_start = tk.Entry(
+            num, width=6, justify="center", font=("Segoe UI", 9), relief="flat", bd=0,
+            bg=C["button"], fg=C["fg"], insertbackground=C["fg"],
+            disabledbackground=sbg, disabledforeground=C["fg_muted"],
+            highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["accent"],
+            selectbackground=C["selected"], selectforeground=C["fg"],
+            validate="key", validatecommand=digits)
+        self.num_start.insert(0, "1")
+        self.num_start.pack(side="left", ipady=3)
+        self.compress = RoundCheck(opts, T["compress"])
+        self.compress.pack(anchor="w", padx=6)
+        # status (progress, saved file + size) at the bottom of the column
+        self.status = tk.Label(opts, text="", bg=sbg, fg=C["fg_muted"], font=("Segoe UI", 9),
+                               anchor="sw", justify="left")
+        self.status.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
+        opts.bind("<Configure>", lambda e: self.status.configure(wraplength=max(e.width - 12, 40)))
+        self._numbers_toggled(False)
+        Tooltip([self.numbers], T["tip_numbers"])
+        Tooltip([self.num_from, self.num_start], T["tip_start"])
+        Tooltip([self.compress], T["tip_compress"])
+
+        # one row: edit buttons on the left, save on the right
         bar = tk.Frame(root, bg=C["bg"])
-        bar.pack(fill="x", padx=16, pady=(4, 4))
+        bar.pack(fill="x", padx=16, pady=(6, 14))
         self._btn(bar, T["add"], self.add_dialog).pack(side="left")
         self._btn(bar, "▲", lambda: self.list.move(-1), square=True).pack(side="left", padx=(8, 0))
         self._btn(bar, "▼", lambda: self.list.move(1), square=True).pack(side="left", padx=(4, 0))
         self._btn(bar, T["remove"], self.list.remove_selected).pack(side="left", padx=(8, 0))
         self._btn(bar, T["clear"], self.list.clear).pack(side="left", padx=(4, 0))
-        self.compress = RoundCheck(bar, T["compress"])
-        self.compress.pack(side="right")
-
-        # save
-        bottom = tk.Frame(root, bg=C["bg"])
-        bottom.pack(fill="x", padx=16, pady=(6, 14))
-        self.status = tk.Label(bottom, text="", bg=C["bg"], fg=C["fg_muted"],
-                               font=("Segoe UI", 9), anchor="w")
-        self.status.pack(side="left", fill="x", expand=True)
         self.save_btn = RoundButton(
-            bottom, T["save"], self.save, bg=C["accent"], fg=C["on_accent"],
+            bar, T["save"], self.save, bg=C["accent"], fg=C["on_accent"],
             hover=C["accent_hover"], press=C["accent_press"],
             font=("Segoe UI Semibold", 10), padx=20, pady=8)
         self.save_btn.pack(side="right")
 
         self._list_changed()
+
+    def _numbers_toggled(self, on):
+        self.num_start.configure(state="normal" if on else "disabled")
+        self.num_from.configure(fg=C["fg"] if on else C["fg_muted"])
+        if on and self.root.focus_get() is not None:
+            self.num_start.focus_set()
+            self.num_start.select_range(0, "end")
 
     def _btn(self, parent, text, cmd, square=False):
         return RoundButton(
@@ -850,6 +984,7 @@ class App:
             return
         self.save_btn.set_enabled(False)
         files, compress = list(self.files), self.compress.value
+        numbers = int(self.num_start.get() or 1) if self.numbers.value else None
 
         def progress(i, total, p):
             text = (T["finishing"] if p is None else
@@ -858,7 +993,7 @@ class App:
 
         def work():
             try:
-                merge(files, out, progress, compress)
+                merge(files, out, progress, compress, numbers)
                 self.root.after(0, lambda: self._done(out, None))
             except Exception as e:  # noqa: BLE001
                 self.root.after(0, lambda e=e: self._done(out, e))

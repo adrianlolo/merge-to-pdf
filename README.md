@@ -2,7 +2,7 @@
 
 A simple Windows app: drag in PDF files and images, and it saves them as a single PDF in the order you added them. Every file (and every page of a PDF) gets its own A4 page.
 
-![App window](docs/screenshot-v1.4.png)
+![App window](docs/screenshot-v1.5.png)
 
 ## Download
 
@@ -18,6 +18,8 @@ The executable is not code-signed, so Windows SmartScreen may warn about an unkn
 - drag rows to reorder them (Ctrl+click and Shift+click select several), or use ▲/▼
 - remove (button or `Delete` key), select all (`Ctrl+A`), clear the list
 - optional **Compress**: images are kept at about 150 dpi on A4 (JPEG quality 75), including the images inside added PDFs; the saved file's size is shown after saving
+- optional **Page numbers** at the bottom center of every page ("3 / 12"), starting from any number you choose; the content is scaled down slightly so the number never covers it
+- hover over an option to see what it does
 - content is scaled with its aspect ratio preserved and centered on A4
 - A4 orientation is chosen automatically (landscape content gets a landscape page)
 - photos are rotated according to EXIF, transparency becomes a white background
