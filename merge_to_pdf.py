@@ -14,6 +14,8 @@ import pymupdf as fitz
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
+import compare as diffeng
+
 # A4 in PDF points
 A4_W, A4_H = 595.276, 841.890
 MARGIN = 0  # page margin in points (0 = content fitted to the page edges)
@@ -26,6 +28,7 @@ COMPRESS_QUALITY = 75
 
 PDF_EXT = {".pdf"}
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+DOC_EXT = diffeng.DOC_EXT   # text documents (comparison only)
 
 # PyMuPDF is not thread-safe: every use goes through this lock
 FITZ_LOCK = threading.Lock()
@@ -48,6 +51,12 @@ C = {
     "on_accent": "#0a0d14",
     "alarm": "#ff6b6b",
     "warn": "#ffcc00",
+    "ok": "#5fd38d",          # comparison: content matches
+    "del_bg": "#2a1519",      # comparison: removed text (line / changed words)
+    "del_word": "#7a2833",
+    "add_bg": "#10291c",      # comparison: added text (line / changed words)
+    "add_word": "#1f6b40",
+    "minor_bg": "#1a2030",    # comparison: minor differences
 }
 
 
@@ -91,6 +100,40 @@ STRINGS = {
         "password": "the file is password-protected",
         "unreadable": "Can't read this file",
         "loading": "…",
+        "tab_merge": "Merge",
+        "tab_compare": "Compare",
+        "ref_title": "REFERENCE",
+        "cmp_title": "TO COMPARE",
+        "ref_hint": "Drop the original files here\n(PDF, DOCX, TXT, images)",
+        "cmp_hint": "Drop the returned files here\n(scans and photos too)",
+        "add_short": "Add",
+        "compare": "Compare",
+        "cmp_types": "PDF, Word, text and images",
+        "need_both": "Add files to both columns first.",
+        "side_ref": "reference",
+        "side_cmp": "compared",
+        "reading": "Reading {side} {i}/{n}: {name}",
+        "reading_page": ", page {p}/{pages}",
+        "cmp_error": "Comparison failed",
+        "cmp_error_msg": "Could not compare the files:\n\n{err}",
+        "no_ocr": "Text recognition (OCR) is not available on this computer, "
+                  "so scans and photos can't be read.",
+        "res_title": "Comparison result",
+        "match": "match",
+        "same": "Content matches",
+        "summary": "Reference: {a} · Compared: {b}",
+        "ocr_pages": " · OCR: {pages}",
+        "show_minor": "Show minor differences ({n})",
+        "no_diffs": "No differences found.",
+        "copy": "Copy report",
+        "copied": "Copied",
+        "close": "Close",
+        "page_short": "p. {p}",
+        "why_ocr": "probably an OCR misread",
+        "why_punct": "punctuation",
+        "why_numbering": "numbering",
+        "why_format": "formatting",
+        "more_words": "… {n} more words …",
     },
     "pl": {
         "hint": "Przeciągnij tutaj pliki PDF lub obrazy\n(JPG, PNG, BMP, GIF, TIFF, WEBP)\n\n"
@@ -129,6 +172,40 @@ STRINGS = {
         "password": "plik jest zabezpieczony hasłem",
         "unreadable": "Nie można odczytać pliku",
         "loading": "…",
+        "tab_merge": "Łączenie",
+        "tab_compare": "Porównanie",
+        "ref_title": "WZORZEC",
+        "cmp_title": "DO PORÓWNANIA",
+        "ref_hint": "Wrzuć tu pliki wzorcowe\n(PDF, DOCX, TXT, obrazy)",
+        "cmp_hint": "Wrzuć tu pliki do porównania\n(także skany i zdjęcia)",
+        "add_short": "Dodaj",
+        "compare": "Porównaj",
+        "cmp_types": "PDF, Word, tekst i obrazy",
+        "need_both": "Dodaj pliki do obu kolumn.",
+        "side_ref": "wzorzec",
+        "side_cmp": "porównywane",
+        "reading": "Odczyt ({side}) {i}/{n}: {name}",
+        "reading_page": ", str. {p}/{pages}",
+        "cmp_error": "Porównanie nie powiodło się",
+        "cmp_error_msg": "Nie udało się porównać plików:\n\n{err}",
+        "no_ocr": "Rozpoznawanie tekstu (OCR) jest niedostępne na tym komputerze, "
+                  "więc nie da się odczytać skanów i zdjęć.",
+        "res_title": "Wynik porównania",
+        "match": "zgodności",
+        "same": "Treść zgodna",
+        "summary": "Wzorzec: {a} · Porównywane: {b}",
+        "ocr_pages": " · OCR: {pages}",
+        "show_minor": "Pokaż drobne różnice ({n})",
+        "no_diffs": "Nie znaleziono różnic.",
+        "copy": "Kopiuj raport",
+        "copied": "Skopiowano",
+        "close": "Zamknij",
+        "page_short": "str. {p}",
+        "why_ocr": "prawdopodobnie błąd OCR",
+        "why_punct": "interpunkcja",
+        "why_numbering": "numeracja",
+        "why_format": "formatowanie",
+        "more_words": "… jeszcze {n} słów …",
     },
 }
 
@@ -154,6 +231,26 @@ def pages_text(n):
             return f"{n} strony"
         return f"{n} stron"
     return "1 page" if n == 1 else f"{n} pages"
+
+
+def _plural(n, one, few, many):
+    if n == 1:
+        return one
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return few
+    return many
+
+
+def words_text(n):
+    if LANG == "pl":
+        return f"{n} " + _plural(n, "słowo", "słowa", "słów")
+    return "1 word" if n == 1 else f"{n} words"
+
+
+def diffs_text(n):
+    if LANG == "pl":
+        return f"Znaleziono {n} " + _plural(n, "różnicę", "różnice", "różnic")
+    return "1 difference found" if n == 1 else f"{n} differences found"
 
 
 def size_text(nbytes):
@@ -296,10 +393,26 @@ THUMB_W, THUMB_H = 34, 48   # A4 portrait box in the list (landscape: swapped)
 _THUMB_SS = 2               # rendered at 2x, then scaled down for smooth edges
 
 
+def _doc_icon(w, h):
+    """A page with grey text lines, for documents without a rendered preview."""
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    m, step = w // 8, h // 16
+    for i, k in enumerate((0.55, 1, 1, 0.8, 0, 1, 1, 0.9, 1, 0.6, 0, 1, 0.95, 0.7)):
+        if k:
+            y = m + i * step
+            d.rectangle((m, y, m + (w - 2 * m) * k, y + step // 3), fill=(185, 190, 198))
+    return img
+
+
 def page_preview(path):
     """The first output page as it will look (A4, content fitted) and a meta line."""
     s = _THUMB_SS
-    if os.path.splitext(path)[1].lower() in PDF_EXT:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in DOC_EXT:
+        content = _doc_icon(THUMB_W * s * 4, THUMB_H * s * 4)
+        meta = f"{'DOCX' if ext == '.docx' else 'TXT'} · {size_text(os.path.getsize(path))}"
+    elif ext in PDF_EXT:
         with FITZ_LOCK:
             doc = fitz.open(path)
             try:
@@ -631,9 +744,10 @@ class FileList(tk.Canvas):
     reorder them; Delete removes, Ctrl+A selects all.
     """
 
-    def __init__(self, parent, on_change):
+    def __init__(self, parent, on_change, hint=None):
         super().__init__(parent, bg=C["surface"], highlightthickness=0, bd=0,
                          yscrollincrement=20)
+        self._hint = hint or T["hint"]
         self.items, self.sel, self._anchor = [], set(), None
         self.on_change = on_change
         self._f_name = tkfont.Font(root=self, family="Segoe UI", size=10)
@@ -662,6 +776,11 @@ class FileList(tk.Canvas):
     def clear(self):
         self.items, self.sel, self._anchor = [], set(), None
         self._changed()
+
+    def clear_selection(self):
+        if self.sel:
+            self.sel, self._anchor = set(), None
+            self.redraw()
 
     def remove_selected(self):
         self.items = [p for i, p in enumerate(self.items) if i not in self.sel]
@@ -709,7 +828,7 @@ class FileList(tk.Canvas):
         self.delete("all")
         w, n = self._width, len(self.items)
         if not n:
-            self.create_text(w / 2, max(self.winfo_height(), 1) / 2, text=T["hint"],
+            self.create_text(w / 2, max(self.winfo_height(), 1) / 2, text=self._hint,
                              fill=C["fg_muted"], font=self._f_hint, justify="center")
             self.configure(scrollregion=(0, 0, w, max(self.winfo_height(), 1)))
             self.yview_moveto(0)
@@ -819,6 +938,235 @@ class FileList(tk.Canvas):
         self.redraw()
 
 
+class Tabs(tk.Canvas):
+    """Segmented control: one rounded pill, the selected segment highlighted."""
+
+    def __init__(self, parent, labels, command, font=("Segoe UI Semibold", 9)):
+        bg = parent.cget("bg")
+        f = tkfont.Font(root=parent, font=font)
+        self._f, self._labels, self._command = f, labels, command
+        self._seg_w = [f.measure(t) + 28 for t in labels]
+        self._h = f.metrics("linespace") + 14
+        w = sum(self._seg_w) + 6
+        super().__init__(parent, width=w, height=self._h, bg=bg, highlightthickness=0,
+                         bd=0, cursor="hand2")
+        self._bg = rounded_image(w, self._h, BTN_RADIUS + 2, C["surface"], C["line"], bg)
+        self._seg = [rounded_image(sw, self._h - 6, BTN_RADIUS, C["selected"], None,
+                                   C["surface"]) for sw in self._seg_w]
+        self.current, self._hover = 0, None
+        self.bind("<ButtonRelease-1>", self._click)
+        self.bind("<Motion>", lambda e: self._set_hover(self._index(e.x)))
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self._draw()
+
+    def _index(self, x):
+        edge = 3
+        for i, sw in enumerate(self._seg_w):
+            edge += sw
+            if x < edge:
+                return i
+        return len(self._seg_w) - 1
+
+    def _set_hover(self, i):
+        if i != self._hover:
+            self._hover = i
+            self._draw()
+
+    def _click(self, e):
+        i = self._index(e.x)
+        if i != self.current:
+            self.current = i
+            self._draw()
+            self._command(i)
+
+    def _draw(self):
+        self.delete("all")
+        self.create_image(0, 0, anchor="nw", image=self._bg)
+        x = 3
+        for i, (label, sw) in enumerate(zip(self._labels, self._seg_w)):
+            if i == self.current:
+                self.create_image(x, 3, anchor="nw", image=self._seg[i])
+            fg = (C["accent_hover"] if i == self.current
+                  else C["fg"] if i == self._hover else C["fg_muted"])
+            self.create_text(x + sw / 2, text_bottom_y(self._f, self._h), anchor="s",
+                             text=label, fill=fg, font=self._f)
+            x += sw
+
+
+def _pct_text(ratio, has_changes):
+    pct = ratio * 100
+    if has_changes:
+        pct = min(pct, 99.9)   # never "100%" while something differs
+    s = f"{pct:.1f}%"
+    return s.replace(".", ",") if LANG == "pl" else s
+
+
+class ResultWindow(tk.Toplevel):
+    """Comparison result: match percentage and the differences as a word diff."""
+
+    def __init__(self, master, res):
+        super().__init__(master, bg=C["bg"])
+        self.res = res
+        self.title(f"{APP_TITLE} – {T['res_title']}")
+        self.geometry("800x660")
+        self.minsize(520, 400)
+        real = res.real
+
+        top = tk.Frame(self, bg=C["bg"])
+        top.pack(fill="x", padx=18, pady=(14, 6))
+        tk.Label(top, text=_pct_text(res.ratio, bool(real)), bg=C["bg"],
+                 fg=C["alarm"] if real else C["ok"],
+                 font=("Segoe UI Semibold", 26)).pack(side="left")
+        info = tk.Frame(top, bg=C["bg"])
+        info.pack(side="left", padx=(14, 0))
+        self.verdict = diffs_text(len(real)) if real else T["same"]
+        tk.Label(info, text=f"{T['match']} · {self.verdict}", bg=C["bg"], fg=C["fg"],
+                 font=("Segoe UI Semibold", 11), anchor="w").pack(anchor="w")
+        words = lambda toks: sum(1 for t in toks if any(c.isalnum() for c in t.text))
+        self.summary = T["summary"].format(a=words_text(words(res.a)),
+                                           b=words_text(words(res.b)))
+        if res.ocr_pages:
+            self.summary += T["ocr_pages"].format(pages=pages_text(res.ocr_pages))
+        tk.Label(info, text=self.summary, bg=C["bg"], fg=C["fg_muted"],
+                 font=("Segoe UI", 9), anchor="w").pack(anchor="w")
+
+        panel = RoundPanel(self, fill=C["surface"], outline=C["line"])
+        panel.pack(fill="both", expand=True, padx=16, pady=6)
+        t = self.text = tk.Text(
+            panel.body, bg=C["surface"], fg=C["fg"], font=("Segoe UI", 10), wrap="word",
+            relief="flat", bd=0, highlightthickness=0, padx=10, pady=6, cursor="arrow",
+            insertwidth=0, selectbackground=C["selected"], selectforeground=C["fg"],
+            spacing1=2, spacing3=2)
+        sb = ttk.Scrollbar(panel.body, command=t.yview, style="Dark.Vertical.TScrollbar")
+        t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True, padx=(0, 4), pady=2)
+        t.tag_configure("hdr", foreground=C["fg_muted"], font=("Segoe UI Semibold", 9),
+                        spacing1=14, spacing3=4)
+        t.tag_configure("first", spacing1=4)
+        t.tag_configure("sign", foreground=C["fg_muted"], font=("Consolas", 10))
+        for kind, line_bg, word_bg in (("del", C["del_bg"], C["del_word"]),
+                                       ("add", C["add_bg"], C["add_word"])):
+            t.tag_configure(f"{kind}_line", background=line_bg, lmargin1=8, lmargin2=30,
+                            rmargin=8)
+            t.tag_configure(f"{kind}_word", background=word_bg)
+            t.tag_configure(f"m{kind}_line", background=C["minor_bg"], lmargin1=8,
+                            lmargin2=30, rmargin=8, foreground=C["fg_muted"])
+            t.tag_configure(f"m{kind}_word", background=C["line"], foreground=C["fg"])
+        t.tag_configure("empty", foreground=C["fg_muted"], justify="center", spacing1=40)
+        for tag in ("del_word", "add_word", "mdel_word", "madd_word", "sign"):
+            t.tag_raise(tag)
+
+        bottom = tk.Frame(self, bg=C["bg"])
+        bottom.pack(fill="x", padx=16, pady=(6, 14))
+        self.show_minor = RoundCheck(bottom, T["show_minor"].format(n=len(res.minor)),
+                                     on_change=lambda v: self._render())
+        if res.minor:
+            self.show_minor.pack(side="left")
+        btn = dict(bg=C["button"], fg=C["fg"], hover=C["selected"], press=C["line"],
+                   outline=C["line"])
+        RoundButton(bottom, T["close"], self.destroy, **btn).pack(side="right")
+        RoundButton(bottom, T["copy"], self._copy, **btn).pack(side="right", padx=(0, 6))
+        self.copied = tk.Label(bottom, text="", bg=C["bg"], fg=C["ok"], font=("Segoe UI", 9))
+        self.copied.pack(side="right", padx=(0, 10))
+        self.bind("<Escape>", lambda e: self.destroy())
+
+        self._render()
+        style_window_frame(self)
+        self.focus_set()
+
+    def _shown(self):
+        return [c for c in self.res.changes if c.kind == "change" or self.show_minor.value]
+
+    def _header(self, c):
+        par, _a, b = c.where()
+        parts = [par] if par else []
+        if b is not None:
+            name = self.res.names_b[b[0]]
+            parts.append(name + (", " + T["page_short"].format(p=b[1]) if b[1] else ""))
+        if c.kind != "change":
+            parts.append(T["why_" + c.why])
+        return " · ".join(parts)
+
+    @staticmethod
+    def _segments(toks, i1, i2):
+        """[(text, changed)] for one diff line: context, changed words, context."""
+        lo, hi = max(0, i1 - diffeng.CONTEXT), min(len(toks), i2 + diffeng.CONTEXT)
+        while lo < i1 and not any(ch.isalnum() for ch in toks[lo].text):
+            lo += 1   # context starts at a word, not at a stray "." or ","
+        mid = list(range(i1, i2))
+        hidden = 0
+        if len(mid) > 80:   # very long removals/additions: head and tail only
+            hidden = len(mid) - 70
+            mid = mid[:40] + [None] + mid[-30:]
+        order = list(range(lo, i1)) + mid + list(range(i2, hi))
+        segs = [("… ", False)] if lo > 0 else []
+        first = True
+        for j in order:
+            changed = j is None or i1 <= j < i2
+            if j is None:
+                segs.append((" " + T["more_words"].format(n=hidden), True))
+                continue
+            tok = toks[j]
+            if tok.space and not first:
+                segs.append((" ", changed and j != i1))
+            segs.append((tok.text, changed))
+            first = False
+        if hi < len(toks):
+            segs.append((" …", False))
+        return segs
+
+    def _render(self):
+        t = self.text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        shown = self._shown()
+        if not shown:
+            t.insert("end", T["no_diffs"], "empty")
+        for n, c in enumerate(shown):
+            hdr_tags = ("hdr", "first") if n == 0 else ("hdr",)
+            t.insert("end", self._header(c) + "\n", hdr_tags)
+            m = "" if c.kind == "change" else "m"
+            for sign, kind, toks, i1, i2 in (("−", "del", c.a, c.a1, c.a2),
+                                             ("+", "add", c.b, c.b1, c.b2)):
+                if i1 == i2:
+                    continue
+                start = t.index("end-1c")
+                t.insert("end", sign + "  ", "sign")
+                for text, changed in self._segments(toks, i1, i2):
+                    t.insert("end", text, f"{m}{kind}_word" if changed else ())
+                t.insert("end", "\n")
+                t.tag_add(f"{m}{kind}_line", start, "end-1c")
+        t.configure(state="disabled")
+
+    def _copy(self):
+        lines = [f"{_pct_text(self.res.ratio, bool(self.res.real))} {T['match']} · "
+                 f"{self.verdict}", self.summary, ""]
+        for c in self._shown():
+            lines.append(f"[{self._header(c)}]")
+            for sign, l, r, toks, i1, i2 in (("-", "[-", "-]", c.a, c.a1, c.a2),
+                                             ("+", "{+", "+}", c.b, c.b1, c.b2)):
+                if i1 == i2:
+                    continue
+                out, opened = [], False
+                for text, changed in self._segments(toks, i1, i2):
+                    if changed and not opened:
+                        out.append(l)
+                        opened = True
+                    elif not changed and opened:
+                        out.append(r)
+                        opened = False
+                    out.append(text)
+                if opened:
+                    out.append(r)
+                lines.append(f"{sign} " + "".join(out).replace(l + " ", " " + l))
+            lines.append("")
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(lines))
+        self.copied.configure(text=T["copied"])
+        self.after(2000, lambda: self.copied.winfo_exists() and self.copied.configure(text=""))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -832,12 +1180,17 @@ class App:
         head.pack(fill="x", padx=16, pady=(14, 6))
         tk.Label(head, text="MERGE TO PDF", bg=C["bg"], fg=C["accent"],
                  font=("Segoe UI Semibold", 13)).pack(side="left")
+        self.tab = 0
+        self.tabs = Tabs(head, [T["tab_merge"], T["tab_compare"]], self._switch)
+        self.tabs.pack(side="left", padx=(18, 0))
+        self.page_merge = tk.Frame(root, bg=C["bg"])
+        self.page_merge.pack(fill="both", expand=True)
         self.count_lbl = tk.Label(head, text="", bg=C["bg"], fg=C["fg_muted"],
                                   font=("Segoe UI", 10))
         self.count_lbl.pack(side="right")
 
         # drop zone + list (3/4 of the width) | options column (1/4)
-        mid = tk.Frame(root, bg=C["bg"])
+        mid = tk.Frame(self.page_merge, bg=C["bg"])
         mid.pack(fill="both", expand=True, padx=16, pady=6)
         mid.grid_columnconfigure(0, weight=3, uniform="cols")
         mid.grid_columnconfigure(1, weight=1, uniform="cols")
@@ -904,7 +1257,7 @@ class App:
         Tooltip([self.compress], T["tip_compress"])
 
         # one row: edit buttons on the left, save on the right
-        bar = tk.Frame(root, bg=C["bg"])
+        bar = tk.Frame(self.page_merge, bg=C["bg"])
         bar.pack(fill="x", padx=16, pady=(6, 14))
         self._btn(bar, T["add"], self.add_dialog).pack(side="left")
         self._btn(bar, "▲", lambda: self.list.move(-1), square=True).pack(side="left", padx=(8, 0))
@@ -918,6 +1271,122 @@ class App:
         self.save_btn.pack(side="right")
 
         self._list_changed()
+        self._build_compare(root)
+
+    # --- tabs
+    def _switch(self, i):
+        self.tab = i
+        (self.page_compare if i == 0 else self.page_merge).pack_forget()
+        (self.page_merge if i == 0 else self.page_compare).pack(fill="both", expand=True)
+        if i == 0:
+            self._list_changed()
+        else:
+            self.count_lbl.configure(text="")
+
+    # --- comparison tab
+    def _build_compare(self, root):
+        page = self.page_compare = tk.Frame(root, bg=C["bg"])
+        cols = tk.Frame(page, bg=C["bg"])
+        cols.pack(fill="both", expand=True, padx=16, pady=6)
+        for c in (0, 1):
+            cols.grid_columnconfigure(c, weight=1, uniform="cmp")
+        cols.grid_rowconfigure(0, weight=1)
+        self.ref_list = self._compare_column(cols, 0, T["ref_title"], T["ref_hint"])
+        self.cmp_list = self._compare_column(cols, 1, T["cmp_title"], T["cmp_hint"])
+        # one selection at a time: clicking a column clears the other one
+        for a, b in ((self.ref_list, self.cmp_list), (self.cmp_list, self.ref_list)):
+            a.bind("<ButtonPress-1>", lambda e, other=b: other.clear_selection(), add="+")
+
+        bar = tk.Frame(page, bg=C["bg"])
+        bar.pack(fill="x", padx=16, pady=(6, 14))
+        lists = (self.ref_list, self.cmp_list)
+        self._btn(bar, "▲", lambda: [l.move(-1) for l in lists], square=True).pack(side="left")
+        self._btn(bar, "▼", lambda: [l.move(1) for l in lists],
+                  square=True).pack(side="left", padx=(4, 0))
+        self._btn(bar, T["remove"], lambda: [l.remove_selected() for l in lists]
+                  ).pack(side="left", padx=(8, 0))
+        self._btn(bar, T["clear"], lambda: [l.clear() for l in lists]
+                  ).pack(side="left", padx=(4, 0))
+        self.cmp_btn = RoundButton(
+            bar, T["compare"], self.run_compare, bg=C["accent"], fg=C["on_accent"],
+            hover=C["accent_hover"], press=C["accent_press"],
+            font=("Segoe UI Semibold", 10), padx=20, pady=8)
+        self.cmp_btn.pack(side="right")
+        self.cmp_status = tk.Label(bar, text="", bg=C["bg"], fg=C["fg_muted"],
+                                   font=("Segoe UI", 9), anchor="w")
+        self.cmp_status.pack(side="left", fill="x", expand=True, padx=12)
+
+    def _compare_column(self, parent, col, title, hint):
+        panel = RoundPanel(parent, fill=C["surface"], outline=C["line"])
+        panel.grid(row=0, column=col, sticky="nsew", padx=(0, 5) if col == 0 else (5, 0))
+        body = panel.body
+        head = tk.Frame(body, bg=C["surface"])
+        head.pack(fill="x", padx=(6, 2), pady=(2, 2))
+        tk.Label(head, text=title, bg=C["surface"], fg=C["fg_muted"],
+                 font=("Segoe UI Semibold", 8)).pack(side="left")
+        lst = FileList(body, on_change=lambda: self.cmp_status.configure(text=""), hint=hint)
+        RoundButton(head, T["add_short"], lambda: self._cmp_add_dialog(lst),
+                    bg=C["button"], fg=C["fg"], hover=C["selected"], press=C["line"],
+                    outline=C["line"], padx=10, pady=3).pack(side="right")
+        sb = ttk.Scrollbar(body, command=lst.yview, style="Dark.Vertical.TScrollbar")
+        lst.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        lst.pack(side="left", fill="both", expand=True, padx=(0, 4), pady=2)
+        for w in (panel, body, head, lst):
+            w.drop_target_register(DND_FILES)
+            w.dnd_bind("<<Drop>>", lambda e, l=lst: self._cmp_add(
+                l, self.root.tk.splitlist(e.data)))
+        return lst
+
+    def _cmp_add(self, lst, paths):
+        skipped = []
+        lst.add(list(self._expand(paths, skipped, diffeng.COMPARE_EXT)))
+        if skipped:
+            self.cmp_status.configure(text=T["skipped"].format(names=", ".join(skipped)),
+                                      fg=C["warn"])
+
+    def _cmp_add_dialog(self, lst):
+        exts = " ".join("*" + e for e in sorted(diffeng.COMPARE_EXT))
+        paths = filedialog.askopenfilenames(
+            title=T["pick_title"],
+            filetypes=[(T["cmp_types"], exts), (T["all_files"], "*.*")])
+        if paths:
+            self._cmp_add(lst, paths)
+
+    def run_compare(self):
+        ref, cmpd = list(self.ref_list.items), list(self.cmp_list.items)
+        if not ref or not cmpd:
+            messagebox.showinfo(APP_TITLE, T["need_both"])
+            return
+        self.cmp_btn.set_enabled(False)
+
+        def progress(side, i, n, path, page, pages, ocr):
+            text = T["reading"].format(side=T["side_" + side], i=i + 1, n=n,
+                                       name=os.path.basename(path))
+            if pages and pages > 1:
+                text += T["reading_page"].format(p=page, pages=pages)
+            if ocr:
+                text += " (OCR)"
+            self.root.after(0, lambda: self.cmp_status.configure(text=text, fg=C["fg_muted"]))
+
+        def work():
+            try:
+                res = diffeng.compare(ref, cmpd, FITZ_LOCK, progress)
+                self.root.after(0, lambda: self._compare_done(res, None))
+            except Exception as e:  # noqa: BLE001
+                self.root.after(0, lambda e=e: self._compare_done(None, e))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _compare_done(self, res, err):
+        self.cmp_btn.set_enabled(True)
+        if err:
+            msg = {"OCR": T["no_ocr"], "password": T["password"]}.get(str(err), str(err))
+            self.cmp_status.configure(text=T["cmp_error"], fg=C["alarm"])
+            messagebox.showerror(APP_TITLE, T["cmp_error_msg"].format(err=msg))
+            return
+        self.cmp_status.configure(text="")
+        ResultWindow(self.root, res)
 
     def _numbers_toggled(self, on):
         self.num_start.configure(state="normal" if on else "disabled")
@@ -941,12 +1410,13 @@ class App:
         self.status.configure(text="", fg=C["fg_muted"])
 
     # --- adding files
-    def _expand(self, paths, skipped):
+    def _expand(self, paths, skipped, exts=PDF_EXT | IMG_EXT):
         for p in paths:
             if os.path.isdir(p):
                 inner = sorted(os.path.join(p, f) for f in os.listdir(p))
-                yield from self._expand([f for f in inner if os.path.isfile(f)], skipped)
-            elif os.path.splitext(p)[1].lower() in PDF_EXT | IMG_EXT:
+                yield from self._expand([f for f in inner if os.path.isfile(f)], skipped,
+                                        exts)
+            elif os.path.splitext(p)[1].lower() in exts:
                 yield p
             else:
                 skipped.append(os.path.basename(p))
@@ -959,7 +1429,11 @@ class App:
                                   fg=C["warn"])
 
     def on_drop(self, event):
-        self.add_paths(self.root.tk.splitlist(event.data))
+        paths = self.root.tk.splitlist(event.data)
+        if self.tab == 1:   # outside the columns: fill the reference first
+            self._cmp_add(self.ref_list if not self.ref_list.items else self.cmp_list, paths)
+        else:
+            self.add_paths(paths)
 
     def add_dialog(self):
         exts = " ".join("*" + e for e in sorted(PDF_EXT | IMG_EXT))
