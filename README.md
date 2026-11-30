@@ -1,23 +1,26 @@
 # Merge to PDF
 
-Prosta aplikacja na Windows: przeciągasz pliki PDF i obrazy, a ona zapisuje je jako jeden PDF w kolejności wrzucania. Każdy plik (i każda strona PDF-a) trafia na osobną stronę A4.
+A simple Windows app: drag in PDF files and images, and it saves them as a single PDF in the order you added them. Every file (and every page of a PDF) gets its own A4 page.
 
-![Okno aplikacji](docs/screenshot.png)
+![App window](docs/screenshot.png)
 
-## Pobieranie
+## Download
 
-Gotowy plik `MergeToPDF.exe` znajdziesz w zakładce **Releases**. To jeden samodzielny plik, bez instalacji i bez Pythona.
+Get the ready-to-run `MergeToPDF.exe` from the **Releases** page. It is a single standalone file: no installation, no Python required (Windows 10/11, 64-bit).
 
-## Funkcje
+The executable is not code-signed, so Windows SmartScreen may warn about an unknown publisher on first launch. Click **More info**, then **Run anyway**.
 
-- przeciąganie plików na okno, na ikonę `.exe` albo całych folderów
-- obsługiwane formaty: PDF, JPG, PNG, BMP, GIF, TIFF (także wielostronicowy), WEBP
-- zmiana kolejności (▲/▼), usuwanie (przycisk lub `Delete`), czyszczenie listy
-- treść skalowana z zachowaniem proporcji i wyśrodkowana na A4
-- orientacja A4 dobierana automatycznie (poziome treści na poziomej stronie)
-- obrót zdjęć zgodnie z EXIF, przezroczystość zamieniana na białe tło
+## Features
 
-## Dodanie do menu Start
+- drag and drop onto the window, onto the `.exe` icon, or whole folders
+- supported formats: PDF, JPG, PNG, BMP, GIF, TIFF (including multi-page), WEBP
+- reorder (▲/▼), remove (button or `Delete` key), clear the list
+- content is scaled with its aspect ratio preserved and centered on A4
+- A4 orientation is chosen automatically (landscape content gets a landscape page)
+- photos are rotated according to EXIF, transparency becomes a white background
+- the interface is in English, or in Polish when Windows is set to Polish
+
+## Add to the Start menu
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\MergeToPDF" | Out-Null
@@ -27,9 +30,11 @@ $s.TargetPath = "$env:LOCALAPPDATA\Programs\MergeToPDF\MergeToPDF.exe"
 $s.Save()
 ```
 
-## Budowanie ze źródeł
+After a few seconds the app shows up in Start menu search as "Merge to PDF". No administrator rights needed.
 
-Wymagany Python 3.12+.
+## Building from source
+
+Requires Python 3.12+.
 
 ```powershell
 py -m venv .venv
@@ -37,8 +42,10 @@ py -m venv .venv
 .\.venv\Scripts\pyinstaller --noconfirm MergeToPDF.spec
 ```
 
-Wynik: `dist\MergeToPDF.exe`. Uruchomienie bez budowania: `.\.venv\Scripts\python merge_to_pdf.py`.
+The result is `dist\MergeToPDF.exe`. To run without building: `.\.venv\Scripts\python merge_to_pdf.py`.
 
-## Licencja
+To force the interface language, set the `MERGETOPDF_LANG` environment variable to `en` or `pl`.
 
-[GNU AGPL v3](LICENSE). Projekt korzysta z [PyMuPDF](https://github.com/pymupdf/PyMuPDF), który jest udostępniany na licencji AGPL, więc ta sama licencja obejmuje całą aplikację.
+## License
+
+[GNU AGPL v3](LICENSE). This project uses [PyMuPDF](https://github.com/pymupdf/PyMuPDF), which is licensed under the AGPL, so the same license applies to the whole application.

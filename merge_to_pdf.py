@@ -1,5 +1,6 @@
-"""Merge to PDF — przeciągnij pliki PDF i obrazy, zapisz jako jeden PDF (A4)."""
+"""Merge to PDF — drop PDF and image files, save them as a single A4 PDF."""
 
+import ctypes
 import io
 import os
 import sys
@@ -11,14 +12,14 @@ import pymupdf as fitz
 from PIL import Image, ImageOps
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
-# A4 w punktach PDF
+# A4 in PDF points
 A4_W, A4_H = 595.276, 841.890
-MARGIN = 0  # margines strony w punktach (0 = treść dopasowana do krawędzi)
+MARGIN = 0  # page margin in points (0 = content fitted to the page edges)
 
 PDF_EXT = {".pdf"}
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
 
-# Kolorystyka
+# Color scheme
 C = {
     "bg0": "#010403", "bg1": "#080d0a", "bg2": "#0f1612", "bg3": "#161f19",
     "bg4": "#1a3327", "line": "#274b34", "line_strong": "#3d6b4c",
@@ -28,15 +29,80 @@ C = {
 }
 
 
-# ---------------------------------------------------------------- logika PDF
+# ------------------------------------------------------------- translations
+
+STRINGS = {
+    "en": {
+        "hint": "Drag PDF files or images here\n(JPG, PNG, BMP, GIF, TIFF, WEBP)\n\n"
+                "or click “Add files”",
+        "add": "Add files",
+        "remove": "Remove",
+        "clear": "Clear",
+        "save": "Save PDF",
+        "count": "Files: {n}",
+        "skipped": "Skipped unsupported: {names}",
+        "pick_title": "Select files",
+        "pick_types": "PDF and images",
+        "all_files": "All files",
+        "add_first": "Add some files first.",
+        "save_title": "Save as",
+        "default_name": "merged.pdf",
+        "no_overwrite": "Cannot overwrite one of the input files.",
+        "processing": "Processing {i}/{total}: {name}",
+        "save_error": "Save failed",
+        "error_msg": "Could not create the PDF:\n\n{err}",
+        "saved": "Saved: {path}",
+        "open_q": "PDF saved. Open the file?",
+        "password": "the file is password-protected",
+    },
+    "pl": {
+        "hint": "Przeciągnij tutaj pliki PDF lub obrazy\n(JPG, PNG, BMP, GIF, TIFF, WEBP)\n\n"
+                "lub kliknij „Dodaj pliki”",
+        "add": "Dodaj pliki",
+        "remove": "Usuń",
+        "clear": "Wyczyść",
+        "save": "Zapisz PDF",
+        "count": "Plików: {n}",
+        "skipped": "Pominięto nieobsługiwane: {names}",
+        "pick_title": "Wybierz pliki",
+        "pick_types": "PDF i obrazy",
+        "all_files": "Wszystkie pliki",
+        "add_first": "Najpierw dodaj pliki.",
+        "save_title": "Zapisz jako",
+        "default_name": "polaczone.pdf",
+        "no_overwrite": "Nie można nadpisać jednego z plików wejściowych.",
+        "processing": "Przetwarzanie {i}/{total}: {name}",
+        "save_error": "Błąd zapisu",
+        "error_msg": "Nie udało się utworzyć PDF:\n\n{err}",
+        "saved": "Zapisano: {path}",
+        "open_q": "PDF zapisany. Otworzyć plik?",
+        "password": "plik jest zabezpieczony hasłem",
+    },
+}
+
+
+def _detect_lang():
+    """Polish if the Windows UI language is Polish, English otherwise."""
+    try:
+        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        return "pl" if (langid & 0x3FF) == 0x15 else "en"
+    except Exception:  # noqa: BLE001
+        return "en"
+
+
+LANG = os.environ.get("MERGETOPDF_LANG") or _detect_lang()
+T = STRINGS.get(LANG, STRINGS["en"])
+
+
+# ---------------------------------------------------------------- PDF logic
 
 def _a4_rect_for(w, h):
-    """Zwraca A4 w orientacji pasującej do treści (pionowa/pozioma)."""
+    """A4 in the orientation that matches the content (portrait/landscape)."""
     return fitz.Rect(0, 0, A4_H, A4_W) if w > h else fitz.Rect(0, 0, A4_W, A4_H)
 
 
 def _fit_rect(page_rect, w, h):
-    """Prostokąt o proporcjach w:h wycentrowany i wpasowany w stronę."""
+    """Rectangle with aspect ratio w:h, centered and fitted into the page."""
     box = fitz.Rect(page_rect.x0 + MARGIN, page_rect.y0 + MARGIN,
                     page_rect.x1 - MARGIN, page_rect.y1 - MARGIN)
     scale = min(box.width / w, box.height / h)
@@ -50,9 +116,9 @@ def _add_pdf(out, path):
     src = fitz.open(path)
     try:
         if src.needs_pass:
-            raise ValueError("plik jest zabezpieczony hasłem")
+            raise ValueError(T["password"])
         for i in range(src.page_count):
-            r = src[i].rect  # uwzględnia rotację strony
+            r = src[i].rect  # accounts for page rotation
             page_rect = _a4_rect_for(r.width, r.height)
             page = out.new_page(width=page_rect.width, height=page_rect.height)
             page.show_pdf_page(_fit_rect(page_rect, r.width, r.height), src, i)
@@ -64,7 +130,7 @@ def _add_image(out, path):
     with Image.open(path) as im:
         frames = []
         n = getattr(im, "n_frames", 1)
-        # wielostronicowy TIFF -> każda klatka osobno; GIF -> tylko pierwsza klatka
+        # multi-page TIFF -> every frame separately; GIF -> first frame only
         if im.format != "TIFF":
             n = 1
         for f in range(n):
@@ -82,7 +148,7 @@ def _add_image(out, path):
     for frame in frames:
         w, h = frame.size
         buf = io.BytesIO()
-        # JPEG wysokiej jakości dla dużych zdjęć, bezstratny PNG dla mniejszych grafik
+        # high-quality JPEG for large photos, lossless PNG for smaller graphics
         if w * h > 1_000_000:
             frame.save(buf, "JPEG", quality=92)
         else:
@@ -113,16 +179,19 @@ def merge(paths, output, progress=None):
 
 # ---------------------------------------------------------------------- GUI
 
+APP_TITLE = "Merge to PDF"
+
+
 class App:
     def __init__(self, root):
         self.root = root
         self.files = []
-        root.title("Merge to PDF")
+        root.title(APP_TITLE)
         root.geometry("640x560")
         root.minsize(480, 400)
         root.configure(bg=C["bg1"])
 
-        # nagłówek
+        # header
         head = tk.Frame(root, bg=C["bg1"])
         head.pack(fill="x", padx=16, pady=(14, 6))
         tk.Label(head, text="MERGE TO PDF", bg=C["bg1"], fg=C["green_bright"],
@@ -131,7 +200,7 @@ class App:
                                   font=("Segoe UI", 10))
         self.count_lbl.pack(side="right")
 
-        # strefa upuszczania + lista
+        # drop zone + list
         zone = tk.Frame(root, bg=C["line"], padx=1, pady=1)
         zone.pack(fill="both", expand=True, padx=16, pady=6)
         inner = tk.Frame(zone, bg=C["bg2"])
@@ -146,10 +215,8 @@ class App:
         sb.pack(side="right", fill="y")
         self.listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
 
-        self.hint = tk.Label(
-            inner, bg=C["bg2"], fg=C["fg_muted"], font=("Segoe UI", 11),
-            text="Przeciągnij tutaj pliki PDF lub obrazy\n"
-                 "(JPG, PNG, BMP, GIF, TIFF, WEBP)\n\nlub kliknij „Dodaj pliki”")
+        self.hint = tk.Label(inner, bg=C["bg2"], fg=C["fg_muted"],
+                             font=("Segoe UI", 11), text=T["hint"])
         self.hint.place(relx=0.5, rely=0.5, anchor="center")
 
         for w in (root, self.listbox, self.hint, inner):
@@ -157,23 +224,23 @@ class App:
             w.dnd_bind("<<Drop>>", self.on_drop)
         self.listbox.bind("<Delete>", lambda e: self.remove())
 
-        # przyciski edycji
+        # edit buttons
         bar = tk.Frame(root, bg=C["bg1"])
         bar.pack(fill="x", padx=16, pady=(4, 4))
-        self._btn(bar, "Dodaj pliki", self.add_dialog).pack(side="left")
+        self._btn(bar, T["add"], self.add_dialog).pack(side="left")
         self._btn(bar, "▲", lambda: self.move(-1), w=3).pack(side="left", padx=(8, 0))
         self._btn(bar, "▼", lambda: self.move(1), w=3).pack(side="left", padx=(4, 0))
-        self._btn(bar, "Usuń", self.remove).pack(side="left", padx=(8, 0))
-        self._btn(bar, "Wyczyść", self.clear).pack(side="left", padx=(4, 0))
+        self._btn(bar, T["remove"], self.remove).pack(side="left", padx=(8, 0))
+        self._btn(bar, T["clear"], self.clear).pack(side="left", padx=(4, 0))
 
-        # zapis
+        # save
         bottom = tk.Frame(root, bg=C["bg1"])
         bottom.pack(fill="x", padx=16, pady=(6, 14))
         self.status = tk.Label(bottom, text="", bg=C["bg1"], fg=C["fg_muted"],
                                font=("Segoe UI", 9), anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
         self.save_btn = tk.Button(
-            bottom, text="Zapisz PDF", command=self.save, bg=C["green"],
+            bottom, text=T["save"], command=self.save, bg=C["green"],
             fg=C["on_green"], activebackground=C["green_bright"],
             activeforeground=C["on_green"], relief="flat", bd=0, padx=18, pady=7,
             font=("Segoe UI Semibold", 10), cursor="hand2")
@@ -188,7 +255,7 @@ class App:
             relief="flat", bd=0, padx=10, pady=5, font=("Segoe UI", 9),
             highlightthickness=1, highlightbackground=C["line"], cursor="hand2")
 
-    # --- operacje na liście
+    # --- list operations
     def add_paths(self, paths):
         skipped = []
         for p in paths:
@@ -203,7 +270,7 @@ class App:
                 skipped.append(os.path.basename(p))
         self.refresh()
         if skipped:
-            self.status.configure(text="Pominięto nieobsługiwane: " + ", ".join(skipped),
+            self.status.configure(text=T["skipped"].format(names=", ".join(skipped)),
                                   fg=C["warn"])
 
     def on_drop(self, event):
@@ -212,8 +279,8 @@ class App:
     def add_dialog(self):
         exts = " ".join("*" + e for e in sorted(PDF_EXT | IMG_EXT))
         paths = filedialog.askopenfilenames(
-            title="Wybierz pliki",
-            filetypes=[("PDF i obrazy", exts), ("Wszystkie pliki", "*.*")])
+            title=T["pick_title"],
+            filetypes=[(T["pick_types"], exts), (T["all_files"], "*.*")])
         if paths:
             self.add_paths(paths)
 
@@ -249,28 +316,29 @@ class App:
             self.hint.place_forget()
         else:
             self.hint.place(relx=0.5, rely=0.5, anchor="center")
-        self.count_lbl.configure(text=f"Plików: {len(self.files)}")
+        self.count_lbl.configure(text=T["count"].format(n=len(self.files)))
         self.status.configure(text="", fg=C["fg_muted"])
 
-    # --- zapis
+    # --- save
     def save(self):
         if not self.files:
-            messagebox.showinfo("Merge to PDF", "Najpierw dodaj pliki.")
+            messagebox.showinfo(APP_TITLE, T["add_first"])
             return
         out = filedialog.asksaveasfilename(
-            title="Zapisz jako", defaultextension=".pdf", initialfile="polaczone.pdf",
-            filetypes=[("PDF", "*.pdf")])
+            title=T["save_title"], defaultextension=".pdf",
+            initialfile=T["default_name"], filetypes=[("PDF", "*.pdf")])
         if not out:
             return
         if os.path.abspath(out).lower() in (os.path.abspath(f).lower() for f in self.files):
-            messagebox.showerror("Merge to PDF", "Nie można nadpisać jednego z plików wejściowych.")
+            messagebox.showerror(APP_TITLE, T["no_overwrite"])
             return
         self.save_btn.configure(state="disabled")
         files = list(self.files)
 
         def progress(i, total, p):
             self.root.after(0, lambda: self.status.configure(
-                text=f"Przetwarzanie {i + 1}/{total}: {os.path.basename(p)}", fg=C["fg_muted"]))
+                text=T["processing"].format(i=i + 1, total=total, name=os.path.basename(p)),
+                fg=C["fg_muted"]))
 
         def work():
             try:
@@ -284,18 +352,18 @@ class App:
     def _done(self, out, err):
         self.save_btn.configure(state="normal")
         if err:
-            self.status.configure(text="Błąd zapisu", fg=C["alarm"])
-            messagebox.showerror("Merge to PDF", f"Nie udało się utworzyć PDF:\n\n{err}")
+            self.status.configure(text=T["save_error"], fg=C["alarm"])
+            messagebox.showerror(APP_TITLE, T["error_msg"].format(err=err))
             return
-        self.status.configure(text=f"Zapisano: {out}", fg=C["green_bright"])
-        if messagebox.askyesno("Merge to PDF", "PDF zapisany. Otworzyć plik?"):
+        self.status.configure(text=T["saved"].format(path=out), fg=C["green_bright"])
+        if messagebox.askyesno(APP_TITLE, T["open_q"]):
             os.startfile(out)
 
 
 def main():
     root = TkinterDnD.Tk()
     app = App(root)
-    # pliki przeciągnięte na ikonę .exe trafiają jako argumenty
+    # files dropped onto the .exe icon arrive as command-line arguments
     if len(sys.argv) > 1:
         app.add_paths(sys.argv[1:])
     root.mainloop()
