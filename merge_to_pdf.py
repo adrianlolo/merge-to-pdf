@@ -3,6 +3,7 @@
 import ctypes
 import io
 import os
+import queue
 import sys
 import threading
 import tkinter as tk
@@ -17,13 +18,21 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 A4_W, A4_H = 595.276, 841.890
 MARGIN = 0  # page margin in points (0 = content fitted to the page edges)
 
+# "Compress": images are kept at about 150 dpi on A4 (long x short side in pixels)
+COMPRESS_LONG, COMPRESS_SHORT = 1754, 1240
+COMPRESS_QUALITY = 75
+
 PDF_EXT = {".pdf"}
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"}
+
+# PyMuPDF is not thread-safe: every use goes through this lock
+FITZ_LOCK = threading.Lock()
 
 # Color scheme: "Night and sky blue" (taste-skill palette blue-black-cornflower)
 C = {
     "bg": "#0a0d14",          # window
     "surface": "#131824",     # file list panel
+    "row_hover": "#18203a",   # list row under the pointer
     "button": "#1a2030",      # secondary buttons
     "selected": "#16314a",    # selected list row, button hover
     "line": "#232b3b",
@@ -50,6 +59,7 @@ STRINGS = {
         "remove": "Remove",
         "clear": "Clear",
         "save": "Save PDF",
+        "compress": "Compress",
         "count": "Files: {n}",
         "skipped": "Skipped unsupported: {names}",
         "pick_title": "Select files",
@@ -60,11 +70,14 @@ STRINGS = {
         "default_name": "merged.pdf",
         "no_overwrite": "Cannot overwrite one of the input files.",
         "processing": "Processing {i}/{total}: {name}",
+        "finishing": "Compressing…",
         "save_error": "Save failed",
         "error_msg": "Could not create the PDF:\n\n{err}",
-        "saved": "Saved: {path}",
+        "saved": "Saved: {name} ({size})",
         "open_q": "PDF saved. Open the file?",
         "password": "the file is password-protected",
+        "unreadable": "Can't read this file",
+        "loading": "…",
     },
     "pl": {
         "hint": "Przeciągnij tutaj pliki PDF lub obrazy\n(JPG, PNG, BMP, GIF, TIFF, WEBP)\n\n"
@@ -73,6 +86,7 @@ STRINGS = {
         "remove": "Usuń",
         "clear": "Wyczyść",
         "save": "Zapisz PDF",
+        "compress": "Kompresuj",
         "count": "Plików: {n}",
         "skipped": "Pominięto nieobsługiwane: {names}",
         "pick_title": "Wybierz pliki",
@@ -83,11 +97,14 @@ STRINGS = {
         "default_name": "polaczone.pdf",
         "no_overwrite": "Nie można nadpisać jednego z plików wejściowych.",
         "processing": "Przetwarzanie {i}/{total}: {name}",
+        "finishing": "Kompresowanie…",
         "save_error": "Błąd zapisu",
         "error_msg": "Nie udało się utworzyć PDF:\n\n{err}",
-        "saved": "Zapisano: {path}",
+        "saved": "Zapisano: {name} ({size})",
         "open_q": "PDF zapisany. Otworzyć plik?",
         "password": "plik jest zabezpieczony hasłem",
+        "unreadable": "Nie można odczytać pliku",
+        "loading": "…",
     },
 }
 
@@ -103,6 +120,24 @@ def _detect_lang():
 
 LANG = os.environ.get("MERGETOPDF_LANG") or _detect_lang()
 T = STRINGS.get(LANG, STRINGS["en"])
+
+
+def pages_text(n):
+    if LANG == "pl":
+        if n == 1:
+            return "1 strona"
+        if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+            return f"{n} strony"
+        return f"{n} stron"
+    return "1 page" if n == 1 else f"{n} pages"
+
+
+def size_text(nbytes):
+    if nbytes < 1024 * 1024:
+        s = f"{max(1, round(nbytes / 1024))} KB"
+    else:
+        s = f"{nbytes / (1024 * 1024):.1f} MB"
+    return s.replace(".", ",") if LANG == "pl" else s
 
 
 # ---------------------------------------------------------------- PDF logic
@@ -137,30 +172,39 @@ def _add_pdf(out, path):
         src.close()
 
 
-def _add_image(out, path):
+def _flatten(frame):
+    """Any image mode -> RGB or L, transparency on white."""
+    if frame.mode in ("RGBA", "LA", "P"):
+        frame = frame.convert("RGBA")
+        bg = Image.new("RGB", frame.size, (255, 255, 255))
+        bg.paste(frame, mask=frame.split()[-1])
+        return bg
+    if frame.mode not in ("RGB", "L"):
+        return frame.convert("RGB")
+    return frame
+
+
+def _image_frames(path):
+    """Upright frames of an image file (every frame of a TIFF, the first otherwise)."""
     with Image.open(path) as im:
+        n = getattr(im, "n_frames", 1) if im.format == "TIFF" else 1
         frames = []
-        n = getattr(im, "n_frames", 1)
-        # multi-page TIFF -> every frame separately; GIF -> first frame only
-        if im.format != "TIFF":
-            n = 1
         for f in range(n):
             im.seek(f)
-            frame = ImageOps.exif_transpose(im.copy())
-            if frame.mode in ("RGBA", "LA", "P"):
-                frame = frame.convert("RGBA")
-                bg = Image.new("RGB", frame.size, (255, 255, 255))
-                bg.paste(frame, mask=frame.split()[-1])
-                frame = bg
-            elif frame.mode not in ("RGB", "L"):
-                frame = frame.convert("RGB")
-            frames.append(frame)
+            frames.append(_flatten(ImageOps.exif_transpose(im.copy())))
+        return frames
 
-    for frame in frames:
+
+def _add_image(out, path, compress=False):
+    for frame in _image_frames(path):
         w, h = frame.size
         buf = io.BytesIO()
-        # high-quality JPEG for large photos, lossless PNG for smaller graphics
-        if w * h > 1_000_000:
+        if compress:
+            limit = (COMPRESS_LONG, COMPRESS_SHORT) if w > h else (COMPRESS_SHORT, COMPRESS_LONG)
+            frame.thumbnail(limit, Image.Resampling.LANCZOS)
+            frame.save(buf, "JPEG", quality=COMPRESS_QUALITY, optimize=True)
+        elif w * h > 1_000_000:
+            # high-quality JPEG for large photos, lossless PNG for smaller graphics
             frame.save(buf, "JPEG", quality=92)
         else:
             frame.save(buf, "PNG")
@@ -169,23 +213,124 @@ def _add_image(out, path):
         page.insert_image(_fit_rect(page_rect, w, h), stream=buf.getvalue())
 
 
-def merge(paths, output, progress=None):
-    out = fitz.open()
-    try:
-        for idx, p in enumerate(paths):
-            if progress:
-                progress(idx, len(paths), p)
-            ext = os.path.splitext(p)[1].lower()
+def merge(paths, output, progress=None, compress=False):
+    with FITZ_LOCK:
+        out = fitz.open()
+        try:
+            for idx, p in enumerate(paths):
+                if progress:
+                    progress(idx, len(paths), p)
+                ext = os.path.splitext(p)[1].lower()
+                try:
+                    if ext in PDF_EXT:
+                        _add_pdf(out, p)
+                    else:
+                        _add_image(out, p, compress)
+                except Exception as e:  # noqa: BLE001
+                    raise RuntimeError(f"{os.path.basename(p)}: {e}") from e
+            if compress:
+                if progress:
+                    progress(len(paths), len(paths), None)
+                try:  # images inside the source PDFs: down to ~150 dpi
+                    out.rewrite_images(dpi_threshold=200, dpi_target=150,
+                                       quality=COMPRESS_QUALITY)
+                except Exception:  # noqa: BLE001  (keep the uncompressed images)
+                    pass
+                try:
+                    out.subset_fonts()
+                except Exception:  # noqa: BLE001
+                    pass
+                out.save(output, garbage=4, deflate=True, deflate_images=True,
+                         deflate_fonts=True, use_objstms=1)
+            else:
+                out.save(output, garbage=3, deflate=True)
+        finally:
+            out.close()
+
+
+# ------------------------------------------------------------- thumbnails
+
+THUMB_W, THUMB_H = 34, 48   # A4 portrait box in the list (landscape: swapped)
+_THUMB_SS = 2               # rendered at 2x, then scaled down for smooth edges
+
+
+def page_preview(path):
+    """The first output page as it will look (A4, content fitted) and a meta line."""
+    s = _THUMB_SS
+    if os.path.splitext(path)[1].lower() in PDF_EXT:
+        with FITZ_LOCK:
+            doc = fitz.open(path)
             try:
-                if ext in PDF_EXT:
-                    _add_pdf(out, p)
-                else:
-                    _add_image(out, p)
-            except Exception as e:  # noqa: BLE001
-                raise RuntimeError(f"{os.path.basename(p)}: {e}") from e
-        out.save(output, garbage=3, deflate=True)
-    finally:
-        out.close()
+                if doc.needs_pass:
+                    raise ValueError(T["password"])
+                n = doc.page_count
+                r = doc[0].rect
+                z = THUMB_H * s / max(r.width, r.height)
+                pix = doc[0].get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+                content = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            finally:
+                doc.close()
+        meta = f"PDF · {pages_text(n)}"
+    else:
+        with Image.open(path) as im:
+            fmt = (im.format or os.path.splitext(path)[1][1:]).upper()
+            n = getattr(im, "n_frames", 1) if im.format == "TIFF" else 1
+            content = _flatten(ImageOps.exif_transpose(im))
+        w, h = content.size
+        meta = f"{fmt} · {w} × {h}" + (f" · {pages_text(n)}" if n > 1 else "")
+        content.thumbnail((THUMB_H * s * 2, THUMB_H * s * 2), Image.Resampling.LANCZOS)
+
+    cw, ch = content.size
+    pw, ph = (THUMB_H, THUMB_W) if cw > ch else (THUMB_W, THUMB_H)
+    page = Image.new("RGB", (pw * s, ph * s), (255, 255, 255))
+    k = min(pw * s / cw, ph * s / ch)
+    content = content.convert("RGB").resize((max(1, round(cw * k)), max(1, round(ch * k))),
+                                            Image.Resampling.LANCZOS)
+    page.paste(content, ((pw * s - content.width) // 2, (ph * s - content.height) // 2))
+    return page.resize((pw, ph), Image.Resampling.LANCZOS), meta
+
+
+class ThumbLoader:
+    """Renders previews on a worker thread; Tk images are made on the main thread."""
+
+    def __init__(self, widget, on_ready):
+        self.widget, self.on_ready = widget, on_ready
+        self.cache = {}          # path -> (PhotoImage | None, meta, ok)
+        self._pending = set()
+        self._jobs, self._done = queue.Queue(), queue.Queue()
+        threading.Thread(target=self._work, daemon=True).start()
+        self._poll()
+
+    def get(self, path):
+        if path in self.cache:
+            return self.cache[path]
+        if path not in self._pending:
+            self._pending.add(path)
+            self._jobs.put(path)
+        return None
+
+    def _work(self):
+        while True:
+            p = self._jobs.get()
+            try:
+                img, meta = page_preview(p)
+                self._done.put((p, img, meta, True))
+            except Exception:  # noqa: BLE001
+                self._done.put((p, None, T["unreadable"], False))
+
+    def _poll(self):
+        changed = False
+        while True:
+            try:
+                p, img, meta, ok = self._done.get_nowait()
+            except queue.Empty:
+                break
+            self.cache[p] = (ImageTk.PhotoImage(img) if img else None, meta, ok)
+            self._pending.discard(p)
+            changed = True
+        if changed:
+            self.on_ready()
+        self.widget.after(80, self._poll)
 
 
 # ---------------------------------------------------------------------- GUI
@@ -226,6 +371,7 @@ def style_window_frame(root):
 
 RADIUS = 10      # list panel
 BTN_RADIUS = 7   # buttons
+ROW_RADIUS = 6   # list rows
 _SS = 4          # supersampling factor for smooth (antialiased) corners
 
 
@@ -245,6 +391,45 @@ def rounded_image(w, h, r, fill, outline=None, bg=None):
     return ImageTk.PhotoImage(im.resize((w, h), Image.Resampling.LANCZOS))
 
 
+def check_image(size, checked, bg, hover=False):
+    """Antialiased checkbox square, ticked or empty."""
+    n = size * _SS
+    im = Image.new("RGB", (n, n), _hex_rgb(bg))
+    d = ImageDraw.Draw(im)
+    if checked:
+        d.rounded_rectangle((0, 0, n - 1, n - 1), radius=4 * _SS, fill=_hex_rgb(C["accent"]))
+        pts = [(0.26 * n, 0.52 * n), (0.43 * n, 0.69 * n), (0.75 * n, 0.34 * n)]
+        d.line(pts, fill=_hex_rgb(C["on_accent"]), width=2 * _SS, joint="curve")
+    else:
+        d.rounded_rectangle((0, 0, n - 1, n - 1), radius=4 * _SS, fill=_hex_rgb(C["button"]),
+                            outline=_hex_rgb(C["thumb_hover"] if hover else C["thumb"]),
+                            width=_SS)
+    return ImageTk.PhotoImage(im.resize((size, size), Image.Resampling.LANCZOS))
+
+
+def text_bottom_y(f, h):
+    """y for anchor="s" text that puts the cap height in the middle of height h.
+
+    Tk centres the whole line box (ascent + descent), which sits capitals ~2px low.
+    """
+    cap = round(f.metrics("ascent") * 0.72)
+    return round((h + cap) / 2 + f.metrics("descent"))
+
+
+def elide(f, text, max_w):
+    """Shorten text with an ellipsis in the middle so it fits max_w pixels."""
+    if f.measure(text) <= max_w:
+        return text
+    stem, ext = os.path.splitext(text)
+    while len(stem) > 4:
+        stem = stem[:len(stem) // 2 - 1] + stem[len(stem) // 2 + 1:]
+        half = len(stem) // 2
+        candidate = f"{stem[:half]}…{stem[half:]}{ext}"
+        if f.measure(candidate) <= max_w:
+            return candidate
+    return f"{stem}…{ext}"
+
+
 class RoundButton(tk.Canvas):
     """Flat button with rounded corners, hover and press states."""
 
@@ -260,14 +445,9 @@ class RoundButton(tk.Canvas):
         self._imgs = {state: rounded_image(w, h, BTN_RADIUS, col, outline, self._parent_bg)
                       for state, col in (("normal", bg), ("hover", hover), ("press", press))}
         self._bg_item = self.create_image(0, 0, anchor="nw", image=self._imgs["normal"])
-        # Optical centring: Tk centres the whole line box (ascent + descent), which
-        # puts capitals ~2px low. Put the baseline so the cap height sits in the
-        # middle instead, and nudge 1px left for the trailing side bearing.
-        ascent, descent = f.metrics("ascent"), f.metrics("descent")
-        cap = round(ascent * 0.72)
-        baseline = (h + cap) / 2
+        # 1px left for the trailing side bearing of multi-letter labels
         cx = w / 2 - (1 if len(text) > 1 else 0)
-        self._text = self.create_text(cx, round(baseline + descent), anchor="s",
+        self._text = self.create_text(cx, text_bottom_y(f, h), anchor="s",
                                       text=text, fill=fg, font=font)
         self._fg = fg
         self.bind("<Enter>", lambda e: self._set(True, "hover"))
@@ -297,6 +477,42 @@ class RoundButton(tk.Canvas):
         self._show("normal")
 
 
+class RoundCheck(tk.Canvas):
+    """Checkbox with a rounded, antialiased box and a label."""
+
+    def __init__(self, parent, text, value=False, font=("Segoe UI", 9)):
+        bg = parent.cget("bg")
+        f = tkfont.Font(root=parent, font=font)
+        box, gap = 16, 8
+        w = box + gap + f.measure(text) + 2
+        h = max(box, f.metrics("linespace")) + 12
+        super().__init__(parent, width=w, height=h, bg=bg, highlightthickness=0, bd=0,
+                         cursor="hand2")
+        self.value, self._inside = value, False
+        self._imgs = {"on": check_image(box, True, bg), "off": check_image(box, False, bg),
+                      "hover": check_image(box, False, bg, hover=True)}
+        self._box = self.create_image(0, h / 2, anchor="w")
+        self.create_text(box + gap, text_bottom_y(f, h), anchor="sw", text=text,
+                         fill=C["fg"], font=font)
+        self.bind("<Enter>", lambda e: self._hover(True))
+        self.bind("<Leave>", lambda e: self._hover(False))
+        self.bind("<ButtonRelease-1>", self._toggle)
+        self._draw()
+
+    def _hover(self, inside):
+        self._inside = inside
+        self._draw()
+
+    def _toggle(self, _e):
+        if self._inside:
+            self.value = not self.value
+            self._draw()
+
+    def _draw(self):
+        key = "on" if self.value else ("hover" if self._inside else "off")
+        self.itemconfigure(self._box, image=self._imgs[key])
+
+
 class RoundPanel(tk.Canvas):
     """Rounded, outlined panel; put children into .body (a plain Frame)."""
 
@@ -319,13 +535,201 @@ class RoundPanel(tk.Canvas):
                            height=max(e.height - 2 * self._inset, 1))
 
 
+ROW_H = 60
+
+
+class FileList(tk.Canvas):
+    """The file list: a preview of each output page, name and details per row.
+
+    Click selects, Ctrl+click adds, Shift+click selects a range; drag rows to
+    reorder them; Delete removes, Ctrl+A selects all.
+    """
+
+    def __init__(self, parent, on_change):
+        super().__init__(parent, bg=C["surface"], highlightthickness=0, bd=0,
+                         yscrollincrement=20)
+        self.items, self.sel, self._anchor = [], set(), None
+        self.on_change = on_change
+        self._f_name = tkfont.Font(root=self, family="Segoe UI", size=10)
+        self._f_meta = tkfont.Font(root=self, family="Segoe UI", size=9)
+        self._f_hint = tkfont.Font(root=self, family="Segoe UI", size=11)
+        self._width, self._row_imgs = 1, {}
+        self._press = None      # (index, y, ctrl, shift)
+        self._drag, self._drop_at, self._hover = False, None, None
+        self.thumbs = ThumbLoader(self, self.redraw)
+
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Motion>", lambda e: self._set_hover(self._index_at(e.y)))
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<MouseWheel>", lambda e: self.yview_scroll(int(-e.delta / 40), "units"))
+        self.bind("<Delete>", lambda e: self.remove_selected())
+        self.bind("<Control-a>", self._select_all)
+
+    # --- public
+    def add(self, paths):
+        self.items.extend(paths)
+        self._changed()
+
+    def clear(self):
+        self.items, self.sel, self._anchor = [], set(), None
+        self._changed()
+
+    def remove_selected(self):
+        self.items = [p for i, p in enumerate(self.items) if i not in self.sel]
+        self.sel, self._anchor = set(), None
+        self._changed()
+
+    def move(self, d):
+        """Move the selected rows one place up (d=-1) or down (d=1)."""
+        sel = sorted(self.sel)
+        if not sel or (d < 0 and sel[0] == 0) or (d > 0 and sel[-1] == len(self.items) - 1):
+            return
+        for i in (sel if d < 0 else reversed(sel)):
+            self.items[i], self.items[i + d] = self.items[i + d], self.items[i]
+        self.sel = {i + d for i in sel}
+        self._anchor = None if self._anchor is None else self._anchor + d
+        self._changed()
+
+    def move_selection_to(self, target):
+        """Put the selected rows, in their order, before row `target`."""
+        if target is None or not self.sel:
+            return
+        idx = sorted(self.sel)
+        moving = [self.items[i] for i in idx]
+        rest = [p for j, p in enumerate(self.items) if j not in self.sel]
+        k = target - sum(1 for i in idx if i < target)
+        self.items = rest[:k] + moving + rest[k:]
+        self.sel, self._anchor = set(range(k, k + len(moving))), k
+        self._changed()
+
+    # --- drawing
+    def _changed(self):
+        self.redraw()
+        self.on_change()
+
+    def _row_img(self, kind):
+        key = (kind, self._width)
+        if key not in self._row_imgs:
+            self._row_imgs = {k: v for k, v in self._row_imgs.items() if k[1] == self._width}
+            col = C["selected"] if kind == "sel" else C["row_hover"]
+            self._row_imgs[key] = rounded_image(self._width - 8, ROW_H - 4, ROW_RADIUS, col,
+                                                None, C["surface"])
+        return self._row_imgs[key]
+
+    def redraw(self):
+        self.delete("all")
+        w, n = self._width, len(self.items)
+        if not n:
+            self.create_text(w / 2, max(self.winfo_height(), 1) / 2, text=T["hint"],
+                             fill=C["fg_muted"], font=self._f_hint, justify="center")
+            self.configure(scrollregion=(0, 0, w, 1))
+            return
+        box_cx = 46 + THUMB_H / 2        # thumbnail box centre (fits landscape too)
+        tx = 46 + THUMB_H + 12           # text column
+        for i, p in enumerate(self.items):
+            y, mid = i * ROW_H, i * ROW_H + ROW_H / 2
+            if i in self.sel:
+                self.create_image(4, y + 2, anchor="nw", image=self._row_img("sel"))
+            elif i == self._hover and not self._drag:
+                self.create_image(4, y + 2, anchor="nw", image=self._row_img("hover"))
+            self.create_text(34, mid, anchor="e", text=str(i + 1), font=self._f_meta,
+                             fill=C["accent"] if i in self.sel else C["fg_muted"])
+            th = self.thumbs.get(p)
+            if th and th[0]:
+                self.create_image(box_cx, mid, image=th[0])
+            else:
+                self.create_rectangle(box_cx - THUMB_W / 2, mid - THUMB_H / 2,
+                                      box_cx + THUMB_W / 2, mid + THUMB_H / 2,
+                                      fill=C["button"], outline=C["line"])
+            name = elide(self._f_name, os.path.basename(p), w - tx - 14)
+            self.create_text(tx, mid - 9, anchor="w", text=name, fill=C["fg"],
+                             font=self._f_name)
+            meta = th[1] if th else T["loading"]
+            self.create_text(tx, mid + 11, anchor="w", text=meta, font=self._f_meta,
+                             fill=C["alarm"] if th and not th[2] else C["fg_muted"])
+        if self._drag and self._drop_at is not None:
+            ly = min(max(self._drop_at * ROW_H, 2), n * ROW_H - 2)
+            self.create_line(10, ly, w - 10, ly, fill=C["accent"], width=2,
+                             capstyle="round")
+        self.configure(scrollregion=(0, 0, w, n * ROW_H))
+
+    def _on_configure(self, e):
+        self._width = e.width
+        self.redraw()
+
+    # --- mouse and keyboard
+    def _index_at(self, y):
+        i = int(self.canvasy(y) // ROW_H)
+        return i if 0 <= i < len(self.items) else None
+
+    def _set_hover(self, i):
+        if i != self._hover:
+            self._hover = i
+            self.redraw()
+
+    def _select_all(self, _e=None):
+        self.sel = set(range(len(self.items)))
+        self.redraw()
+        return "break"
+
+    def _on_press(self, e):
+        self.focus_set()
+        i = self._index_at(e.y)
+        ctrl, shift = bool(e.state & 0x4), bool(e.state & 0x1)
+        self._press, self._drag = (i, e.y, ctrl, shift), False
+        if i is None:
+            if not (ctrl or shift):
+                self.sel, self._anchor = set(), None
+        elif shift and self._anchor is not None:
+            a, b = sorted((self._anchor, i))
+            self.sel = set(range(a, b + 1))
+        elif ctrl:
+            self.sel ^= {i}
+            self._anchor = i
+        elif i not in self.sel:
+            self.sel, self._anchor = {i}, i
+        # a click on a row of a multi-selection narrows it on release, unless dragged
+        self.redraw()
+
+    def _on_drag(self, e):
+        if not self._press or self._press[0] is None:
+            return
+        if not self._drag:
+            if abs(e.y - self._press[1]) < 5:
+                return
+            self._drag = True
+            if self._press[0] not in self.sel:
+                self.sel = {self._press[0]}
+            self.configure(cursor="fleur")
+        h = self.winfo_height()
+        if e.y < 24:
+            self.yview_scroll(-1, "units")
+        elif e.y > h - 24:
+            self.yview_scroll(1, "units")
+        y = self.canvasy(e.y)
+        self._drop_at = max(0, min(len(self.items), int(round(y / ROW_H))))
+        self.redraw()
+
+    def _on_release(self, _e):
+        press, dragged, target = self._press, self._drag, self._drop_at
+        self._press, self._drag, self._drop_at = None, False, None
+        self.configure(cursor="")
+        if dragged:
+            self.move_selection_to(target)
+        elif press and press[0] is not None and not press[2] and not press[3]:
+            self.sel, self._anchor = {press[0]}, press[0]
+        self.redraw()
+
+
 class App:
     def __init__(self, root):
         self.root = root
-        self.files = []
         root.title(APP_TITLE)
-        root.geometry("640x560")
-        root.minsize(480, 400)
+        root.geometry("680x620")
+        root.minsize(520, 420)
         root.configure(bg=C["bg"])
 
         # header
@@ -342,10 +746,6 @@ class App:
         zone.pack(fill="both", expand=True, padx=16, pady=6)
         inner = zone.body
 
-        self.listbox = tk.Listbox(
-            inner, bg=C["surface"], fg=C["fg"], selectbackground=C["selected"],
-            selectforeground=C["accent_hover"], highlightthickness=0, bd=0,
-            activestyle="none", font=("Segoe UI", 10), selectmode="extended")
         style = ttk.Style(root)
         style.theme_use("clam")  # the only built-in theme whose scrollbar takes colours
         style.configure(
@@ -356,29 +756,27 @@ class App:
                   background=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])],
                   lightcolor=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])],
                   darkcolor=[("pressed", C["thumb_hover"]), ("active", C["thumb_hover"])])
-        sb = ttk.Scrollbar(inner, command=self.listbox.yview,
-                           style="Dark.Vertical.TScrollbar")
-        self.listbox.configure(yscrollcommand=sb.set)
+
+        self.list = FileList(inner, on_change=self._list_changed)
+        sb = ttk.Scrollbar(inner, command=self.list.yview, style="Dark.Vertical.TScrollbar")
+        self.list.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
-        self.listbox.pack(side="left", fill="both", expand=True, padx=(4, 6), pady=2)
+        self.list.pack(side="left", fill="both", expand=True, padx=(0, 4), pady=2)
 
-        self.hint = tk.Label(inner, bg=C["surface"], fg=C["fg_muted"],
-                             font=("Segoe UI", 11), text=T["hint"])
-        self.hint.place(relx=0.5, rely=0.5, anchor="center")
-
-        for w in (root, zone, self.listbox, self.hint, inner):
+        for w in (root, zone, inner, self.list):
             w.drop_target_register(DND_FILES)
             w.dnd_bind("<<Drop>>", self.on_drop)
-        self.listbox.bind("<Delete>", lambda e: self.remove())
 
-        # edit buttons
+        # edit buttons + compression
         bar = tk.Frame(root, bg=C["bg"])
         bar.pack(fill="x", padx=16, pady=(4, 4))
         self._btn(bar, T["add"], self.add_dialog).pack(side="left")
-        self._btn(bar, "▲", lambda: self.move(-1), square=True).pack(side="left", padx=(8, 0))
-        self._btn(bar, "▼", lambda: self.move(1), square=True).pack(side="left", padx=(4, 0))
-        self._btn(bar, T["remove"], self.remove).pack(side="left", padx=(8, 0))
-        self._btn(bar, T["clear"], self.clear).pack(side="left", padx=(4, 0))
+        self._btn(bar, "▲", lambda: self.list.move(-1), square=True).pack(side="left", padx=(8, 0))
+        self._btn(bar, "▼", lambda: self.list.move(1), square=True).pack(side="left", padx=(4, 0))
+        self._btn(bar, T["remove"], self.list.remove_selected).pack(side="left", padx=(8, 0))
+        self._btn(bar, T["clear"], self.list.clear).pack(side="left", padx=(4, 0))
+        self.compress = RoundCheck(bar, T["compress"])
+        self.compress.pack(side="right")
 
         # save
         bottom = tk.Frame(root, bg=C["bg"])
@@ -392,7 +790,7 @@ class App:
             font=("Segoe UI Semibold", 10), padx=20, pady=8)
         self.save_btn.pack(side="right")
 
-        self.refresh()
+        self._list_changed()
 
     def _btn(self, parent, text, cmd, square=False):
         return RoundButton(
@@ -400,20 +798,28 @@ class App:
             press=C["line"], outline=C["line"], padx=10 if square else 12,
             min_width=36 if square else 0)
 
-    # --- list operations
-    def add_paths(self, paths):
-        skipped = []
+    @property
+    def files(self):
+        return self.list.items
+
+    def _list_changed(self):
+        self.count_lbl.configure(text=T["count"].format(n=len(self.files)))
+        self.status.configure(text="", fg=C["fg_muted"])
+
+    # --- adding files
+    def _expand(self, paths, skipped):
         for p in paths:
             if os.path.isdir(p):
                 inner = sorted(os.path.join(p, f) for f in os.listdir(p))
-                self.add_paths([f for f in inner if os.path.isfile(f)])
-                continue
-            ext = os.path.splitext(p)[1].lower()
-            if ext in PDF_EXT or ext in IMG_EXT:
-                self.files.append(p)
+                yield from self._expand([f for f in inner if os.path.isfile(f)], skipped)
+            elif os.path.splitext(p)[1].lower() in PDF_EXT | IMG_EXT:
+                yield p
             else:
                 skipped.append(os.path.basename(p))
-        self.refresh()
+
+    def add_paths(self, paths):
+        skipped = []
+        self.list.add(list(self._expand(paths, skipped)))
         if skipped:
             self.status.configure(text=T["skipped"].format(names=", ".join(skipped)),
                                   fg=C["warn"])
@@ -429,42 +835,6 @@ class App:
         if paths:
             self.add_paths(paths)
 
-    def selected(self):
-        return list(self.listbox.curselection())
-
-    def move(self, d):
-        sel = self.selected()
-        if not sel:
-            return
-        if (d < 0 and sel[0] == 0) or (d > 0 and sel[-1] == len(self.files) - 1):
-            return
-        for i in (sel if d < 0 else reversed(sel)):
-            self.files[i], self.files[i + d] = self.files[i + d], self.files[i]
-        self.refresh([i + d for i in sel])
-
-    def remove(self):
-        for i in reversed(self.selected()):
-            del self.files[i]
-        self.refresh()
-
-    def clear(self):
-        self.files.clear()
-        self.refresh()
-
-    def refresh(self, select=()):
-        self.listbox.delete(0, "end")
-        for n, p in enumerate(self.files, 1):
-            self.listbox.insert("end", f"  {n:>3}.   {os.path.basename(p)}")
-        for i in select:
-            self.listbox.selection_set(i)
-        # the hint stays placed and only changes stacking: unmapping it left a ghost
-        if self.files:
-            self.hint.lower(self.listbox)
-        else:
-            self.hint.lift(self.listbox)
-        self.count_lbl.configure(text=T["count"].format(n=len(self.files)))
-        self.status.configure(text="", fg=C["fg_muted"])
-
     # --- save
     def save(self):
         if not self.files:
@@ -479,16 +849,16 @@ class App:
             messagebox.showerror(APP_TITLE, T["no_overwrite"])
             return
         self.save_btn.set_enabled(False)
-        files = list(self.files)
+        files, compress = list(self.files), self.compress.value
 
         def progress(i, total, p):
-            self.root.after(0, lambda: self.status.configure(
-                text=T["processing"].format(i=i + 1, total=total, name=os.path.basename(p)),
-                fg=C["fg_muted"]))
+            text = (T["finishing"] if p is None else
+                    T["processing"].format(i=i + 1, total=total, name=os.path.basename(p)))
+            self.root.after(0, lambda: self.status.configure(text=text, fg=C["fg_muted"]))
 
         def work():
             try:
-                merge(files, out, progress)
+                merge(files, out, progress, compress)
                 self.root.after(0, lambda: self._done(out, None))
             except Exception as e:  # noqa: BLE001
                 self.root.after(0, lambda e=e: self._done(out, e))
@@ -501,7 +871,10 @@ class App:
             self.status.configure(text=T["save_error"], fg=C["alarm"])
             messagebox.showerror(APP_TITLE, T["error_msg"].format(err=err))
             return
-        self.status.configure(text=T["saved"].format(path=out), fg=C["accent_hover"])
+        self.status.configure(
+            text=T["saved"].format(name=os.path.basename(out),
+                                   size=size_text(os.path.getsize(out))),
+            fg=C["accent_hover"])
         if messagebox.askyesno(APP_TITLE, T["open_q"]):
             os.startfile(out)
 
