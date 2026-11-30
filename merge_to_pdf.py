@@ -7,9 +7,10 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 
 import pymupdf as fitz
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 # A4 in PDF points
@@ -32,6 +33,7 @@ C = {
     "fg_muted": "#8891a1",
     "accent": "#5ab9fc",
     "accent_hover": "#8ccfff",
+    "accent_press": "#3a9ee6",
     "on_accent": "#0a0d14",
     "alarm": "#ff6b6b",
     "warn": "#ffcc00",
@@ -222,6 +224,101 @@ def style_window_frame(root):
         pass
 
 
+RADIUS = 10      # list panel
+BTN_RADIUS = 7   # buttons
+_SS = 4          # supersampling factor for smooth (antialiased) corners
+
+
+def _hex_rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def rounded_image(w, h, r, fill, outline=None, bg=None):
+    """Antialiased rounded rectangle as a Tk image (Tk's canvas draws jagged arcs)."""
+    w, h = max(int(w), 2 * r + 2), max(int(h), 2 * r + 2)
+    im = Image.new("RGB", (w * _SS, h * _SS), _hex_rgb(bg or fill))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, w * _SS - 1, h * _SS - 1), radius=r * _SS,
+                        fill=_hex_rgb(fill),
+                        outline=_hex_rgb(outline) if outline else None,
+                        width=_SS if outline else 0)
+    return ImageTk.PhotoImage(im.resize((w, h), Image.Resampling.LANCZOS))
+
+
+class RoundButton(tk.Canvas):
+    """Flat button with rounded corners, hover and press states."""
+
+    def __init__(self, parent, text, command, *, bg, fg, hover, press, outline=None,
+                 font=("Segoe UI", 9), padx=12, pady=6, min_width=0):
+        self._parent_bg = parent.cget("bg")
+        f = tkfont.Font(root=parent, font=font)
+        w = max(f.measure(text) + 2 * padx, min_width)
+        h = f.metrics("linespace") + 2 * pady
+        super().__init__(parent, width=w, height=h, bg=self._parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._cmd, self._enabled, self._inside = command, True, False
+        self._imgs = {state: rounded_image(w, h, BTN_RADIUS, col, outline, self._parent_bg)
+                      for state, col in (("normal", bg), ("hover", hover), ("press", press))}
+        self._bg_item = self.create_image(0, 0, anchor="nw", image=self._imgs["normal"])
+        # Optical centring: Tk centres the whole line box (ascent + descent), which
+        # puts capitals ~2px low. Put the baseline so the cap height sits in the
+        # middle instead, and nudge 1px left for the trailing side bearing.
+        ascent, descent = f.metrics("ascent"), f.metrics("descent")
+        cap = round(ascent * 0.72)
+        baseline = (h + cap) / 2
+        cx = w / 2 - (1 if len(text) > 1 else 0)
+        self._text = self.create_text(cx, round(baseline + descent), anchor="s",
+                                      text=text, fill=fg, font=font)
+        self._fg = fg
+        self.bind("<Enter>", lambda e: self._set(True, "hover"))
+        self.bind("<Leave>", lambda e: self._set(False, "normal"))
+        self.bind("<ButtonPress-1>", lambda e: self._enabled and self._show("press"))
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def _show(self, state):
+        self.itemconfigure(self._bg_item, image=self._imgs[state])
+
+    def _set(self, inside, state):
+        self._inside = inside
+        if self._enabled:
+            self._show(state)
+
+    def _release(self, _e):
+        if not self._enabled:
+            return
+        self._show("hover" if self._inside else "normal")
+        if self._inside:
+            self._cmd()
+
+    def set_enabled(self, enabled):
+        self._enabled = enabled
+        self.itemconfigure(self._text, fill=self._fg if enabled else C["fg_muted"])
+        self.configure(cursor="hand2" if enabled else "arrow")
+        self._show("normal")
+
+
+class RoundPanel(tk.Canvas):
+    """Rounded, outlined panel; put children into .body (a plain Frame)."""
+
+    def __init__(self, parent, *, fill, outline, radius=RADIUS):
+        super().__init__(parent, bg=parent.cget("bg"), highlightthickness=0, bd=0)
+        self._fill, self._outline, self._r = fill, outline, radius
+        self._img = None
+        self._bg_item = self.create_image(0, 0, anchor="nw")
+        self.body = tk.Frame(self, bg=fill)
+        # inset so the square body never covers the rounded corners
+        self._inset = radius // 2 + 2
+        self._win = self.create_window(self._inset, self._inset, anchor="nw", window=self.body)
+        self.bind("<Configure>", self._redraw)
+
+    def _redraw(self, e):
+        self._img = rounded_image(e.width, e.height, self._r, self._fill, self._outline,
+                                  self.cget("bg"))
+        self.itemconfigure(self._bg_item, image=self._img)
+        self.itemconfigure(self._win, width=max(e.width - 2 * self._inset, 1),
+                           height=max(e.height - 2 * self._inset, 1))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -241,10 +338,9 @@ class App:
         self.count_lbl.pack(side="right")
 
         # drop zone + list
-        zone = tk.Frame(root, bg=C["line"], padx=1, pady=1)
+        zone = RoundPanel(root, fill=C["surface"], outline=C["line"])
         zone.pack(fill="both", expand=True, padx=16, pady=6)
-        inner = tk.Frame(zone, bg=C["surface"])
-        inner.pack(fill="both", expand=True)
+        inner = zone.body
 
         self.listbox = tk.Listbox(
             inner, bg=C["surface"], fg=C["fg"], selectbackground=C["selected"],
@@ -264,13 +360,13 @@ class App:
                            style="Dark.Vertical.TScrollbar")
         self.listbox.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
-        self.listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        self.listbox.pack(side="left", fill="both", expand=True, padx=(4, 6), pady=2)
 
         self.hint = tk.Label(inner, bg=C["surface"], fg=C["fg_muted"],
                              font=("Segoe UI", 11), text=T["hint"])
         self.hint.place(relx=0.5, rely=0.5, anchor="center")
 
-        for w in (root, self.listbox, self.hint, inner):
+        for w in (root, zone, self.listbox, self.hint, inner):
             w.drop_target_register(DND_FILES)
             w.dnd_bind("<<Drop>>", self.on_drop)
         self.listbox.bind("<Delete>", lambda e: self.remove())
@@ -279,8 +375,8 @@ class App:
         bar = tk.Frame(root, bg=C["bg"])
         bar.pack(fill="x", padx=16, pady=(4, 4))
         self._btn(bar, T["add"], self.add_dialog).pack(side="left")
-        self._btn(bar, "▲", lambda: self.move(-1), w=3).pack(side="left", padx=(8, 0))
-        self._btn(bar, "▼", lambda: self.move(1), w=3).pack(side="left", padx=(4, 0))
+        self._btn(bar, "▲", lambda: self.move(-1), square=True).pack(side="left", padx=(8, 0))
+        self._btn(bar, "▼", lambda: self.move(1), square=True).pack(side="left", padx=(4, 0))
         self._btn(bar, T["remove"], self.remove).pack(side="left", padx=(8, 0))
         self._btn(bar, T["clear"], self.clear).pack(side="left", padx=(4, 0))
 
@@ -290,21 +386,19 @@ class App:
         self.status = tk.Label(bottom, text="", bg=C["bg"], fg=C["fg_muted"],
                                font=("Segoe UI", 9), anchor="w")
         self.status.pack(side="left", fill="x", expand=True)
-        self.save_btn = tk.Button(
-            bottom, text=T["save"], command=self.save, bg=C["accent"],
-            fg=C["on_accent"], activebackground=C["accent_hover"],
-            activeforeground=C["on_accent"], relief="flat", bd=0, padx=18, pady=7,
-            font=("Segoe UI Semibold", 10), cursor="hand2")
+        self.save_btn = RoundButton(
+            bottom, T["save"], self.save, bg=C["accent"], fg=C["on_accent"],
+            hover=C["accent_hover"], press=C["accent_press"],
+            font=("Segoe UI Semibold", 10), padx=20, pady=8)
         self.save_btn.pack(side="right")
 
         self.refresh()
 
-    def _btn(self, parent, text, cmd, w=None):
-        return tk.Button(
-            parent, text=text, command=cmd, width=w, bg=C["button"], fg=C["fg"],
-            activebackground=C["selected"], activeforeground=C["accent_hover"],
-            relief="flat", bd=0, padx=10, pady=5, font=("Segoe UI", 9),
-            highlightthickness=1, highlightbackground=C["line"], cursor="hand2")
+    def _btn(self, parent, text, cmd, square=False):
+        return RoundButton(
+            parent, text, cmd, bg=C["button"], fg=C["fg"], hover=C["selected"],
+            press=C["line"], outline=C["line"], padx=10 if square else 12,
+            min_width=36 if square else 0)
 
     # --- list operations
     def add_paths(self, paths):
@@ -384,7 +478,7 @@ class App:
         if os.path.abspath(out).lower() in (os.path.abspath(f).lower() for f in self.files):
             messagebox.showerror(APP_TITLE, T["no_overwrite"])
             return
-        self.save_btn.configure(state="disabled")
+        self.save_btn.set_enabled(False)
         files = list(self.files)
 
         def progress(i, total, p):
@@ -402,7 +496,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _done(self, out, err):
-        self.save_btn.configure(state="normal")
+        self.save_btn.set_enabled(True)
         if err:
             self.status.configure(text=T["save_error"], fg=C["alarm"])
             messagebox.showerror(APP_TITLE, T["error_msg"].format(err=err))
